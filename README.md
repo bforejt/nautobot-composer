@@ -1,12 +1,12 @@
 # Nautobot Docker Compose — Network Source of Truth
 
-Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0, 3.1, and 2.x via the `setup.sh -v` flag.
+Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0 through 3.3 and 2.4 via the `setup.sh -v` flag (default: 3.3).
 
 ## Stack Components
 
 | Component | Image | Purpose |
 |-----------|-------|---------|
-| **Nautobot** | Custom (based on `networktocode/nautobot:3.1-py3.12`) | Web UI, REST/GraphQL API, application server |
+| **Nautobot** | Custom (based on `networktocode/nautobot:3.3-py3.12`) | Web UI, REST/GraphQL API, application server |
 | **Celery Worker** | Same custom image | Background task execution (jobs, webhooks, Git sync) |
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
@@ -177,7 +177,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 |----------|---------|
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
-| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.1-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
+| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
 | `NAUTOBOT_ALLOWED_HOSTS` | Comma-separated hostnames/IPs allowed to reach Nautobot |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
@@ -380,7 +380,7 @@ Major version upgrades require new App versions. Each upgrade is unique and shou
 3. **Review `nautobot_config.py`** — update the `PLUGINS` and `PLUGINS_CONFIG` entries for any Apps that changed their module names or configuration format between major versions. (`requirements-2.x.txt` and `requirements-3.x.txt` already pin the right App versions for each line; setup.sh switches the symlink automatically.)
 4. **Run setup with the new version, build, start, wait:**
    ```bash
-   ./setup.sh -v 3.1 --build --start --wait
+   ./setup.sh -v 3.3 --build --start --wait
    ```
    The `--wait` step blocks until the migration sequence finishes — useful here because major-version migrations are the slowest.
 
@@ -867,6 +867,93 @@ Validate from the device with `test aaa group tacacs+ <user> <pass> legacy` and 
 - **What to back up:** the `nautobot_tacacs` volume (rendered last-good config + accounting logs) and `./secrets/tacacs/` (per-device keys — associations are authored in Nautobot, but the key material lives only in these files).
 - **Reset:** `./reset.sh` removes the container, the `nautobot_tacacs` volume, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
 
+## Entra ID SSO (Optional)
+
+Users sign in to Nautobot with Microsoft Entra ID. Their Entra **app roles** become Nautobot groups and set the superuser/staff flags on every login. Users already signed in to Entra on their laptop (Entra-joined or registered devices, or an existing browser session) click **Continue with SSO** and are normally logged straight in.
+
+This uses Nautobot's built-in group sync (`nautobot.extras.group_sync`) and python-social-auth. Both are already in the image, so no Apps or extra packages are needed. OIDC (`social_core.backends.azuread_tenant.AzureADTenantOAuth2`, single tenant) is the recommended protocol; SAML 2.0 is supported as an alternative.
+
+**Supported versions: Nautobot 2.4.41+, 3.2.4+ and 3.3+.** Group sync on older releases, including every 3.0.x and 3.1.x, never revokes access when the claim is empty and can log the whole SSO response, tokens included; before 2.4.41 / 3.2.2 it also ignores SAML role attributes. With SSO on, `setup.sh` refuses those trains and Nautobot refuses to start on them.
+
+### Entra setup: OIDC (recommended)
+
+All placeholders below (`nautobot.example.com`, `nautobot-admins`, …) are examples; use your own values.
+
+1. **App registrations → New registration.** Supported account types: *this organizational directory only* (single tenant). Redirect URI: platform **Web**, `https://nautobot.example.com/complete/azuread-tenant-oauth2/`. The URI must match the address users browse to exactly, including the trailing slash and any non-443 port.
+2. **Certificates & secrets → New client secret.** Copy the secret's **Value** (not its ID) and note its expiry date: logins fail once it expires.
+3. **App roles → Create app role**, one per access level, with *Allowed member types* including Users/Groups. The role's **Value** is what appears in the token, for example `nautobot-admins` and `nautobot-operators`.
+4. **Enterprise applications → your app → Properties → Assignment required? = Yes.** Users without an assignment then can't sign in at all. This is what closes the "missing claim" gap described in [How access is decided](#how-access-is-decided).
+5. **Enterprise applications → your app → Users and groups → Add user/group.** Choose a role for each assignment. Assigning groups needs Entra ID P1/P2.
+6. From the app registration's **Overview**, copy the **Directory (tenant) ID** and the **Application (client) ID**.
+
+### Entra setup: SAML (alternative)
+
+1. **Enterprise applications → New application → Create your own application** (non-gallery) → **Single sign-on → SAML**.
+2. **Basic SAML Configuration:** Identifier (Entity ID) `https://nautobot.example.com/`; Reply URL (ACS) `https://nautobot.example.com/complete/saml/`; Sign on URL `https://nautobot.example.com/login/`. The Sign on URL makes the My Apps tile start the login at Nautobot. Nautobot 3.2.11+ refuses logins that start at Entra (IdP-initiated) by default.
+3. **SAML Certificates:** download **Certificate (Base64)**. Remove the `BEGIN`/`END` lines and the line breaks, so the certificate body is a single line.
+4. From the **Set up** section, copy **Login URL** and **Microsoft Entra Identifier**.
+5. Create the app roles in the matching **App registration** (step 3 of the OIDC setup), then set **Assignment required? = Yes** and assign users/groups with roles (steps 4–5 above).
+6. **Attributes & Claims:** the user's roles must reach Nautobot as a claim. Entra's role claim type is `http://schemas.microsoft.com/ws/2008/06/identity/claims/role`, which is the default for `AAD_ROLES_GROUP_NAME` in SAML mode. If you name the claim differently, set `AAD_ROLES_GROUP_NAME` to that name. Nautobot requires `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name` (the UPN, used as the username) and `http://schemas.microsoft.com/identity/claims/objectidentifier` (the permanent user ID: unlike the UPN, it is never renamed or reassigned). It also picks up `.../claims/emailaddress`, `.../claims/givenname` and `.../claims/surname` when present; a user without them can still log in.
+
+Nautobot supports one SAML identity provider at a time.
+
+### Configure and start
+
+```bash
+./setup.sh -v 3.3 --with-sso          # OIDC; --with-sso=saml for SAML
+# edit .env: fill in the AAD_* values (table below)
+./setup.sh -v 3.3 --build --start --wait
+```
+
+`--with-sso` only writes `NAUTOBOT_SSO_BACKEND` to `.env`; the setting then stays on for later runs. `--start` refuses to run while a required value is empty. Every `setup.sh` run re-pins `NAUTOBOT_VERSION`, so keep passing a supported `-v` (the default, 3.3, is supported). `--without-sso` switches SSO off and keeps the `AAD_*` values. The local login form stays available either way, so the `admin` account `setup.sh` created remains a break-glass login.
+
+To apply a change to an `AAD_*` value on a running stack, run `docker compose up -d`. After changing the version, rebuild as well (`--build`, which pulls a fresh base image while SSO is on).
+
+| Variable | Protocol | Maps to | Example |
+|---|---|---|---|
+| `NAUTOBOT_SSO_BACKEND` | both | which backend is enabled | `oidc`, `saml`, or empty (off) |
+| `AAD_ROLES_GROUP_NAME` | both | `SSO_CLAIMS_GROUP`: the **name of the claim** that carries the roles, not a group name. Empty = `roles` (OIDC) or `http://schemas.microsoft.com/ws/2008/06/identity/claims/role` (SAML). | `roles` |
+| `AAD_SUPERUSER_GROUPS` | both | `SSO_SUPERUSER_GROUPS` (comma-separated; spaces trimmed, empty entries dropped) | `nautobot-admins` |
+| `AAD_STAFF_GROUPS` | both | `SSO_STAFF_GROUPS` (same format) | `group-x,group-y` |
+| `AAD_OAUTH2_TENANT_ID` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_TENANT_ID` | `00000000-0000-0000-0000-000000000000` |
+| `AAD_OAUTH2_KEY` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_KEY` | `<application-client-id>` |
+| `AAD_OAUTH2_SECRET` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_SECRET` | `<client-secret>` |
+| `AAD_SAML_SP_ENTITY_ID` | saml, required | `SOCIAL_AUTH_SAML_SP_ENTITY_ID` (the Identifier you entered in Entra) | `https://nautobot.example.com/` |
+| `AAD_SAML_IDP_ENTITY_ID` | saml, required | IdP `entity_id` ("Microsoft Entra Identifier") | `https://sts.windows.net/00000000-…/` |
+| `AAD_SAML_IDP_SSO_URL` | saml, required | IdP `url` ("Login URL") | `https://login.microsoftonline.com/00000000-…/saml2` |
+| `AAD_SAML_IDP_CERT` | saml, required | IdP `x509cert` (one-line Base64 body) | `MIIC8D…` |
+
+A required value that is missing stops Nautobot at startup with an `ImproperlyConfigured` error naming the variable; the error never contains the value. To sync only some roles into Nautobot groups, set Nautobot's own `NAUTOBOT_SSO_SYNC_GROUPS` (superuser/staff still come from the whole claim).
+
+Every role in the claim becomes a Nautobot **group** of the same name, created on first sight with no permissions. Grant permissions to those groups in **Admin → Permissions**. Superusers need none.
+
+### Verify a login
+
+1. In a private browser window, open `https://nautobot.example.com/login/` and click **Continue with SSO**. Entra should send you back logged in.
+2. As an admin, open **Admin → Users → the new user** and check that **Superuser status / Staff status** and **Groups** match the user's Entra roles.
+3. Check the claim Nautobot received. For OIDC, the ID token is stored with the user's social-auth record, and this prints only its `roles` claim:
+
+   ```bash
+   docker compose exec nautobot nautobot-server nbshell --command '
+   import base64, json
+   from social_django.models import UserSocialAuth
+   token = UserSocialAuth.objects.filter(user__username="<username>").latest("modified").extra_data["id_token"]
+   payload = token.split(".")[1]
+   print(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("roles"))'
+   ```
+
+   Do this once for a user assigned a **non-admin** role. A list such as `['nautobot-operators']` confirms Entra sends the claim to every assigned user, which is what the access model below relies on. `None` means the claim is absent: see [troubleshooting](#sso-login-works-but-groupsflags-dont-change).
+4. Change that user's role in Entra and log in again. The groups and flags should follow.
+
+### How access is decided
+
+> **Warning — sync replaces access at every SSO login.** Groups and the superuser/staff flags of an SSO user are overwritten from the token each time they log in. Groups added by hand in Nautobot to an SSO user are removed at their next login. Manage access in Entra.
+
+- **Role changed or removed in Entra:** takes effect at the user's **next SSO login**, not before.
+- **User unassigned or disabled in Entra:** they can no longer sign in, but **Nautobot is not told.** Their superuser/staff flags stay set in the database, existing browser sessions run until they expire, and **their API tokens keep working.** When offboarding, also deactivate the user in **Admin → Users** (untick *Active*) and delete their API tokens.
+- **Missing claim:** Nautobot treats a token *without* the roles claim as "say nothing": access stays as it was and a warning is logged. An *empty* claim revokes all groups and flags. Microsoft's documentation does not state whether Entra omits `roles` or sends it empty for a user with no role; its general rule is that claims are only present when they have a value. With **Assignment required? = Yes**, a user must be assigned to the app to sign in, and assigning a user to an app that defines app roles normally means picking a role, so a user losing all roles can't log in at all. That's why step 4 of the setup is not optional. One exception: an assignment made before the app had roles (or through the API without a role) is *Default Access*, which carries no role. Check **Users and groups** for assignments whose role reads *Default Access* and replace them. Step 3 of *Verify a login* confirms the claim is present for an assigned user.
+- **Usernames:** OIDC users are named from the token's display name (python-social-auth's Azure AD behavior); SAML users from their UPN. Switching protocols later creates new accounts.
+
 ## Troubleshooting
 
 Issues that have come up enough to be worth documenting. Each entry says what you'll see, why it happens, and how to recover.
@@ -900,7 +987,7 @@ Common causes:
 
 Both healthchecks read files the Nautobot processes touch themselves, so no Django boot happens per check:
 
-- **Worker** — `/tmp/nautobot_celery_worker_ready` must exist and `/tmp/nautobot_celery_worker_heartbeat` must have been touched within 30 s (the worker touches it every second). These files exist only when `NAUTOBOT_CELERY_HEALTH_PROBES_AS_FILES=true`, which `docker-compose.yml` sets on the worker, and only on **Nautobot ≥ 2.4.24 / ≥ 3.0.1**. Every `setup.sh -v` train (2.4, 3.0, 3.1, 3.2) resolves to a release above that floor; a hand-pinned patch tag below it fails the check permanently.
+- **Worker** — `/tmp/nautobot_celery_worker_ready` must exist and `/tmp/nautobot_celery_worker_heartbeat` must have been touched within 30 s (the worker touches it every second). These files exist only when `NAUTOBOT_CELERY_HEALTH_PROBES_AS_FILES=true`, which `docker-compose.yml` sets on the worker, and only on **Nautobot ≥ 2.4.24 / ≥ 3.0.1**. Every `setup.sh -v` train (2.4, 3.0, 3.1, 3.2, 3.3) resolves to a release above that floor; a hand-pinned patch tag below it fails the check permanently.
 - **Beat** — `/tmp/nautobot_celery_beat_heartbeat` must have been touched within 60 s (beat touches it every scheduler tick, ≤ 5 s apart; Nautobot ≥ 2.2.0, no opt-in).
 
 The check prints why it failed. Read the last few results:
@@ -992,6 +1079,30 @@ docker compose logs tacacs | grep 'AD TLS check'
 | `ERROR: TACACS_AD_TLS_NAME entry '…' contains '*', ignored` | ldap3 treats `*` as "accept any certificate name". | List the real name(s). |
 | Each failed login counts **once** toward AD lockout | Upstream re-bound as the *previous* user on the next request, so failures counted twice and stale passwords locked users out after a password change. The module now re-binds as the service account on every request. | Expected. |
 
+### SSO: Nautobot won't start after enabling SSO
+
+`docker compose logs nautobot` ends in `ImproperlyConfigured`:
+
+- **`AAD_… must be set when NAUTOBOT_SSO_BACKEND=…`** — fill in the named value in `.env`, then `docker compose up -d`.
+- **`Entra ID SSO needs Nautobot 2.4.41+, 3.2.4+ or 3.3.0+ (running X)`** — the running image is too old. A floating train such as `-v 2.4` can still be an old locally cached base image: rebuild with `docker compose build --pull`, then `docker compose up -d`. Or switch SSO off with `./setup.sh --without-sso`.
+
+### SSO: Entra shows an error instead of returning to Nautobot
+
+- **Redirect URI mismatch** — the URI registered in Entra must equal `https://<the address in the browser>/complete/azuread-tenant-oauth2/` (OIDC) or `/complete/saml/` (SAML) exactly, trailing slash and port included.
+- **User not assigned to the application** — expected with *Assignment required? = Yes* for users without a role assignment. Assign them a role.
+- **Invalid client secret** — the secret expired, or the secret's ID was pasted instead of its Value.
+
+### SSO: login works but groups/flags don't change
+
+Group sync logs a warning when the claim is missing: `docker compose logs nautobot | grep -i "claim from SSO"`. The warning lists the names of the claims the token *did* contain; it never logs their values. Common causes:
+
+- **The user has no app role.** The assignment has no role, or *Assignment required?* is off and the user isn't assigned. Fix the assignment in Entra.
+- **The claim name doesn't match.** `AAD_ROLES_GROUP_NAME` must be the claim's exact name: `roles` for OIDC, or the role claim type for SAML (`http://schemas.microsoft.com/ws/2008/06/identity/claims/role` unless you renamed it). Empty uses the right default.
+- **The roles are on a different app.** App roles must be defined on the same app registration whose client ID (OIDC) or enterprise application (SAML) Nautobot uses.
+- **SAML only:** the role claim is not issued. Check *Attributes & Claims*.
+
+When a claim *is* present, roles that are not in `AAD_SUPERUSER_GROUPS` / `AAD_STAFF_GROUPS` still become groups but grant no flags. Compare spellings exactly; matching is case-sensitive.
+
 ### GitLab won't start — port 8080 / 8443 / 2222 already in use
 
 The GitLab opt-in profile binds 8080 (HTTP), 8443 (HTTPS), and 2222 (SSH) on the host. If something else on the host is using one of those, GitLab fails to start.
@@ -1054,7 +1165,7 @@ The repository ships [`docker-compose.override.prod.yml.example`](docker-compose
 cp docker-compose.override.prod.yml.example docker-compose.override.yml
 # Edit docker-compose.override.yml + create a Caddyfile alongside it (both gitignored).
 # Then update .env for production and bring the stack up:
-./setup.sh -v 3.1 --build --start --wait
+./setup.sh -v 3.3 --build --start --wait
 ```
 
 Other items the override doesn't (and shouldn't) handle for you:

@@ -15,17 +15,17 @@
 # so this works identically on Linux and macOS without sudo.
 #
 # Usage:
-#   ./setup.sh                        Latest Nautobot 3.1 on Python 3.12
+#   ./setup.sh                        Latest Nautobot 3.3 on Python 3.12
 #   ./setup.sh -v 3.0                 Nautobot 3.0 on Python 3.12
 #   ./setup.sh -v 2.4                 Nautobot 2.4 on Python 3.12
-#   ./setup.sh -v 3.1 -p 3.11        Nautobot 3.1 on Python 3.11
+#   ./setup.sh -v 3.3 -p 3.11        Nautobot 3.3 on Python 3.11
 #   ./setup.sh --debug                Enable bash trace (set -x)
 # =============================================================================
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
-NAUTOBOT_VERSION="3.1"
+NAUTOBOT_VERSION="3.3"
 PYTHON_VERSION="3.12"
 DEBUG_MODE=false
 DO_BUILD=false
@@ -40,6 +40,9 @@ FORGE=""
 NFV_JOBS=""
 NFV_SECRETS=""
 PROFILE_TACACS=""
+# Entra ID SSO switch (--with-sso[=oidc|saml] / --without-sso).  Empty = leave
+# NAUTOBOT_SSO_BACKEND in .env untouched; oidc/saml/off = set or clear it.
+SSO_MODE=""
 # Explicit device-facing firmware base URL (--firmware-url).  Empty = derive
 # from the host's primary IP where needed (see FIRMWARE_BASE_URL handling).
 FIRMWARE_URL=""
@@ -105,6 +108,23 @@ while [[ $# -gt 0 ]]; do
             PROFILE_TACACS="$new"
             shift
             ;;
+        --with-sso|--with-sso=*|--without-sso)
+            case "$1" in
+                --without-sso)               new=off ;;
+                --with-sso|--with-sso=oidc)  new=oidc ;;
+                --with-sso=saml)             new=saml ;;
+                *)
+                    echo "ERROR: $1 — the SSO protocol must be oidc or saml (e.g. --with-sso=saml)." >&2
+                    exit 1
+                    ;;
+            esac
+            if [[ -n "$SSO_MODE" && "$SSO_MODE" != "$new" ]]; then
+                echo "ERROR: conflicting --with-sso / --without-sso flags." >&2
+                exit 1
+            fi
+            SSO_MODE="$new"
+            shift
+            ;;
         --enable-forge|--disable-forge)
             new=$([[ "$1" == --disable-* ]] && echo off || echo on)
             if [[ -n "$FORGE" && "$FORGE" != "$new" ]]; then
@@ -153,12 +173,12 @@ while [[ $# -gt 0 ]]; do
             cat <<'HELP'
 Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--with-answer-service] [--answer-service-version TAG]
-                  [--with-tacacs] [--firmware-url URL]
+                  [--with-tacacs] [--with-sso[=oidc|saml]] [--firmware-url URL]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
 
 Options:
-  -v, --version VERSION   Nautobot version (default: 3.1)
+  -v, --version VERSION   Nautobot version (default: 3.3)
   -p, --python  PYTHON    Python version suffix (default: 3.12)
       --with-gitlab       Enable the GitLab add-on: adds 'gitlab' to
                           COMPOSE_PROFILES in .env, so it starts with the
@@ -220,6 +240,16 @@ Options:
                           Active Directory users + Nautobot-rendered device
                           inventory — see README)
       --without-tacacs    Disable the TACACS+ add-on
+      --with-sso[=oidc|saml]
+                          Enable Microsoft Entra ID single sign-on with
+                          app-role group sync (bare --with-sso = oidc).
+                          Writes NAUTOBOT_SSO_BACKEND to .env; fill in the
+                          AAD_* values there (see README: Entra ID SSO).
+                          Needs Nautobot 2.4.41+, 3.2.4+ or 3.3+ — refused
+                          on the 3.0 and 3.1 trains.  --start refuses while
+                          a required AAD_* value is empty
+      --without-sso       Disable SSO (clears NAUTOBOT_SSO_BACKEND; the
+                          AAD_* values are kept).  Local logins work either way
       --firmware-url URL  Device-facing firmware download base URL, written
                           to .env as FIRMWARE_BASE_URL and passed through to
                           the Nautobot worker (used by the nautobot-upgrades
@@ -264,7 +294,7 @@ Examples:
   # nautobot-proxmox jobs — they refuse an older service), then pull it.
   # Pass -v on an existing install: every run re-pins NAUTOBOT_VERSION to its
   # default (editing ANSWER_SERVICE_VERSION in .env by hand avoids that).
-  ./setup.sh -v 3.1 --answer-service-version v0.2.0
+  ./setup.sh -v 3.3 --answer-service-version v0.2.0
   docker compose pull answer-service && docker compose up -d
 
   # Enable the firmware server on an existing install and start it.
@@ -280,8 +310,12 @@ Examples:
   # Older Nautobot 2.x line.
   ./setup.sh -v 2.4 --build --start --wait
 
+  # Turn on Entra ID SSO (OIDC), then fill in the AAD_* values in .env.
+  ./setup.sh -v 3.3 --with-sso
+  ./setup.sh -v 3.3 --build --start --wait
+
   # Pin a different Python version.
-  ./setup.sh -v 3.1 -p 3.11
+  ./setup.sh -v 3.3 -p 3.11
 HELP
             exit 0
             ;;
@@ -529,6 +563,42 @@ set_env_var() {
     rm -f "${ENV_FILE}.bak"
 }
 
+# Entra ID SSO variables (README: Entra ID SSO).  Written empty — SSO stays
+# off until './setup.sh --with-sso' sets NAUTOBOT_SSO_BACKEND, and the AAD_*
+# values are tenant-specific, so there is nothing sensible to default.
+SSO_ENV_KEYS=(
+    NAUTOBOT_SSO_BACKEND
+    AAD_ROLES_GROUP_NAME AAD_SUPERUSER_GROUPS AAD_STAFF_GROUPS
+    AAD_OAUTH2_TENANT_ID AAD_OAUTH2_KEY AAD_OAUTH2_SECRET
+    AAD_SAML_SP_ENTITY_ID AAD_SAML_IDP_ENTITY_ID AAD_SAML_IDP_SSO_URL AAD_SAML_IDP_CERT
+)
+SSO_ENV_HEADER='# ---------------------------------------------------------------------------
+# Entra ID single sign-on (optional — README: Entra ID SSO; env.example)
+# NAUTOBOT_SSO_BACKEND: empty (off), oidc or saml — set it with
+# ./setup.sh --with-sso[=saml] / --without-sso.  Needs Nautobot 2.4.41+,
+# 3.2.4+ or 3.3+.
+# ---------------------------------------------------------------------------'
+
+# Image tags that can carry the group_sync Entra SSO relies on.  A floating
+# train (2.4, 3.2, 3.3...) resolves to its latest patch, which is above the
+# floor.  Unparseable tags pass: nautobot_config.py checks the running
+# version at startup either way.
+sso_version_supported() {
+    local ver="${1%%-*}" maj min pat
+    IFS=. read -r maj min pat _ <<< "$ver"
+    [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 0
+    pat="${pat%%[!0-9]*}"
+    if (( maj > 3 || (maj == 3 && min >= 3) )); then
+        return 0
+    elif (( maj == 3 && min == 2 )); then
+        [[ -z "$pat" ]] || (( pat >= 4 ))
+    elif (( maj == 2 && min == 4 )); then
+        [[ -z "$pat" ]] || (( pat >= 41 ))
+    else
+        return 1
+    fi
+}
+
 # Read a variable out of .env the way Compose's dotenv parser resolves it.
 # A naive `cut | tr -d '" '` disagrees with Compose on four spellings that
 # occur in real files — single quotes, a trailing CR from a CRLF-saved
@@ -554,6 +624,51 @@ env_value() {
     esac
     printf '%s' "$v"
 }
+
+# ---------------------------------------------------------------------------
+# Entra ID SSO pre-check — before anything is written
+# ---------------------------------------------------------------------------
+# NAUTOBOT_SSO_BACKEND persists in .env, so check the state this run WOULD
+# leave behind (this run's flag, else the existing .env value) against this
+# run's version: a later './setup.sh -v 3.1' must not leave SSO on for a
+# train that cannot run it.  Refusing here, before .env or anything else is
+# touched, leaves a working install as it was.
+case "$SSO_MODE" in
+    oidc|saml) SSO_BACKEND="$SSO_MODE" ;;
+    off)       SSO_BACKEND="" ;;
+    *)         SSO_BACKEND="$(env_value NAUTOBOT_SSO_BACKEND | tr '[:upper:]' '[:lower:]')" ;;
+esac
+SSO_MISSING=()
+if [[ -n "$SSO_BACKEND" ]]; then
+    case "$SSO_BACKEND" in
+        oidc) SSO_REQUIRED=( AAD_OAUTH2_TENANT_ID AAD_OAUTH2_KEY AAD_OAUTH2_SECRET ) ;;
+        saml) SSO_REQUIRED=( AAD_SAML_SP_ENTITY_ID AAD_SAML_IDP_ENTITY_ID AAD_SAML_IDP_SSO_URL AAD_SAML_IDP_CERT ) ;;
+        *)
+            echo "ERROR: NAUTOBOT_SSO_BACKEND in .env must be empty, oidc or saml (found '${SSO_BACKEND}')." >&2
+            exit 1
+            ;;
+    esac
+    if ! sso_version_supported "$NAUTOBOT_IMAGE_TAG"; then
+        echo "ERROR: Entra ID SSO (NAUTOBOT_SSO_BACKEND=${SSO_BACKEND}) needs Nautobot 2.4.41+, 3.2.4+" >&2
+        echo "       or 3.3+, but this run selects ${NAUTOBOT_IMAGE_TAG} — Nautobot would refuse to start." >&2
+        echo "       Pick a supported train (e.g. -v 3.3) or turn SSO off with --without-sso." >&2
+        echo "       Nothing was changed." >&2
+        exit 1
+    fi
+    # No xtrace while the values are read: --debug must not print secrets.
+    { set +x; } 2>/dev/null
+    for key in "${SSO_REQUIRED[@]}"; do
+        [[ -n "$(env_value "$key")" ]] || SSO_MISSING+=( "$key" )
+    done
+    [[ "$DEBUG_MODE" == true ]] && set -x
+    if [[ ${#SSO_MISSING[@]} -gt 0 && "$DO_START" == true ]]; then
+        echo "ERROR: Entra ID SSO (${SSO_BACKEND}) is on but these .env values are empty:" >&2
+        echo "       ${SSO_MISSING[*]}" >&2
+        echo "       Nautobot refuses to start without them.  Fill them in (README: Entra ID SSO)" >&2
+        echo "       or run with --without-sso, then re-run.  Nothing was changed." >&2
+        exit 1
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Preflight checks
@@ -870,6 +985,9 @@ TACACS_NAUTOBOT_TOKEN=
 TACACS_DEVICE_TAG=tacacs
 TACACS_RENDER_INTERVAL=300
 TACACS_BREAKGLASS_USER=breakglass
+
+${SSO_ENV_HEADER}
+$(printf '%s=\n' "${SSO_ENV_KEYS[@]}")
 EOF
 
     chmod 600 "$ENV_FILE"
@@ -1016,6 +1134,19 @@ elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^TACACS_DEFAULT_KEY=' "$ENV_FILE"; then
     TACACS_KEY="$(generate_alphanum 32)"
     printf '\nTACACS_DEFAULT_KEY=%s\n' "$TACACS_KEY" >> "$ENV_FILE"
     echo "  .env: TACACS_DEFAULT_KEY generated and appended (32 chars)"
+fi
+
+# Backward-compat: older .env files predate Entra ID SSO.  Append each key
+# that is missing, one by one — never a whole block, which would put empty
+# duplicates after values the user already added by hand (the last
+# definition wins in a dotenv file).
+SSO_MISSING_KEYS=()
+for key in "${SSO_ENV_KEYS[@]}"; do
+    grep -qE "^${key}=" "$ENV_FILE" || SSO_MISSING_KEYS+=( "$key" )
+done
+if [[ ${#SSO_MISSING_KEYS[@]} -gt 0 ]]; then
+    { printf '\n%s\n' "$SSO_ENV_HEADER"; printf '%s=\n' "${SSO_MISSING_KEYS[@]}"; } >> "$ENV_FILE"
+    echo "  .env: Entra ID SSO variables appended (${#SSO_MISSING_KEYS[@]}, empty — SSO stays off until --with-sso)"
 fi
 
 # Backward-compat / override: FIRMWARE_BASE_URL — the device-facing download
@@ -1257,6 +1388,28 @@ EOF
     echo "  .env: COMPOSE_PROFILES → '${NEW_PROFILES}'"
 fi
 echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the stack: up -d, reboot, systemd)"
+
+# ---------------------------------------------------------------------------
+# Entra ID SSO (--with-sso[=oidc|saml] / --without-sso)
+# ---------------------------------------------------------------------------
+# The checks ran before anything was written (see "Entra ID SSO pre-check");
+# this only applies the switch and reports what is still missing.
+case "$SSO_MODE" in
+    oidc|saml)
+        set_env_var NAUTOBOT_SSO_BACKEND "$SSO_MODE"
+        echo "  .env: NAUTOBOT_SSO_BACKEND → ${SSO_MODE}"
+        ;;
+    off)
+        set_env_var NAUTOBOT_SSO_BACKEND ""
+        echo "  .env: NAUTOBOT_SSO_BACKEND cleared — SSO off (AAD_* values kept)"
+        ;;
+esac
+if [[ -n "$SSO_BACKEND" && ${#SSO_MISSING[@]} -gt 0 ]]; then
+    echo "  NOTE: Entra ID SSO (${SSO_BACKEND}) is on; fill in these .env values before starting:"
+    echo "        ${SSO_MISSING[*]}"
+elif [[ -n "$SSO_BACKEND" ]]; then
+    echo "  .env: Entra ID SSO on (${SSO_BACKEND})"
+fi
 
 # Echo the active environment tier so the user sees what they're operating on.
 CURRENT_ENV="$(env_value NAUTOBOT_ENV)"
@@ -1875,11 +2028,20 @@ if [[ "$DO_BUILD" == true ]]; then
             BUILD_SERVICES+=( "$svc" )
         done < <(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" config --services)
         if [[ ${#BUILD_SERVICES[@]} -gt 0 ]]; then
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build "${BUILD_SERVICES[@]}"
+            # --pull with SSO on: see the comment in the branch below.
+            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${SSO_BACKEND:+--pull} "${BUILD_SERVICES[@]}"
         fi
     else
-        echo "Building the Nautobot image (docker compose build)..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build
+        # With SSO on, refresh the base image: a floating train cached
+        # locally (e.g. an old 2.4) can predate the release SSO needs, and
+        # Nautobot would then refuse to start.
+        if [[ -n "$SSO_BACKEND" ]]; then
+            echo "Building the Nautobot image (docker compose build --pull — SSO is on)..."
+            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build --pull
+        else
+            echo "Building the Nautobot image (docker compose build)..."
+            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build
+        fi
     fi
 fi
 
