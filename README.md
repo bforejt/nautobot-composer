@@ -324,9 +324,15 @@ What the scripts check and guarantee:
 
 ### Reset
 
-`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another project's data:
+`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
 
-- **GitLab volumes** have unprefixed names (`gitlab_data`, ...) that another checkout could share. One is removed only if its label names this project (volumes created by `setup.sh` carry one), or it is unlabelled and `gitlab` is in this project's `COMPOSE_PROFILES`; a volume another project's container uses is skipped with its name shown.
+- its label names another project (`setup.sh` labels the volumes it creates);
+- a container that uses it belongs to another checkout folder that still exists (Compose records each container's folder); or
+- for a core volume without a label (created before labels): this checkout has no `.env` and no container using it, i.e. there is no sign it was ever installed here.
+
+Any such core volume, or another live checkout with the same project name, makes `reset.sh` **refuse with nothing changed**: it lists each volume and the reason, and `--force` does not get past it. Add-on and GitLab volumes are skipped instead, with the reason shown; the three GitLab volumes are removed or kept together, and `--rebuild` then leaves GitLab off. Containers left over from a deleted clone (their folder is gone) are still removed, after asking.
+
+- **GitLab volumes** without a label are removed only when `gitlab` is in this checkout's `COMPOSE_PROFILES`.
 - **Kept add-ons keep what they mount**: under `--keep-answer-service` the firmware volume stays too, because the answer service mounts it.
 
 ### Load Test Data
@@ -376,7 +382,7 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
 
-To get the new, safer settings, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
+To get the new, safer settings, run `./setup.sh --build --start --wait`. No other flags are needed: the choices earlier runs made (version, add-ons, SSO and so on) are stored in `.env` and read from there. Or run a plain `./setup.sh` to review `.env` first, then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
 
 What `setup.sh` changes on an existing install:
 

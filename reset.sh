@@ -104,11 +104,10 @@ if [[ -n "$OVERRIDE_FILE" ]]; then
     CORE_VOLUMES+=( "${PROJECT_NAME}_caddy_data" "${PROJECT_NAME}_caddy_config" )
 fi
 GITLAB_VOLUMES=(
-    # GitLab — opt-in profile (external).  The names are generic, so they are
-    # only removed when they are provably this project's: labelled
-    # com.nautobot-composer.project=<project> (setup.sh labels the volumes it
-    # creates), or — for older unlabelled volumes — gitlab is in this
-    # project's COMPOSE_PROFILES.  See "GitLab volume ownership" below.
+    # GitLab — opt-in profile (external).  Generic names, so besides the
+    # checks every volume gets (see "Volume ownership" below) an unlabelled
+    # one is only this project's when gitlab is in its COMPOSE_PROFILES, and
+    # the three are removed or kept together.
     "gitlab_config"
     "gitlab_logs"
     "gitlab_data"
@@ -385,6 +384,205 @@ if ! command -v docker &>/dev/null; then
     echo "ERROR: docker is not installed or not in PATH." >&2
     exit 1
 fi
+if ! docker info &>/dev/null; then
+    echo "ERROR: cannot reach the Docker daemon, so volume ownership cannot be" >&2
+    echo "  checked.  Start Docker (or fix its permissions) and run reset.sh again." >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Volume ownership — decided before anything is stopped or removed
+# ---------------------------------------------------------------------------
+# The core and GitLab volumes have fixed, unprefixed names, so a second
+# checkout on this host (another clone, a worktree) sees the same volumes.
+# setup.sh labels the volumes it creates com.nautobot-composer.project=
+# <project>, but a project name is not a checkout (two clones in folders of
+# the same name share it), and volumes from before the label have none.  So
+# each existing volume is checked against:
+#   * its label — another project's name means it is not ours;
+#   * the containers that mount it — Compose records each one's checkout
+#     folder (com.docker.compose.project.working_dir).  A folder that still
+#     exists, is not this one and holds a compose file is a live checkout:
+#     not ours.  A folder that is gone is a phantom of a deleted clone, swept
+#     in [1/4] as before;
+#   * for an unlabelled core volume, evidence that this checkout was ever
+#     installed: its .env, or a container of this folder using the volume.
+# A core volume that is not ours REFUSES the whole reset: wiping the rest
+# (and .env, with the database password) around a kept database helps no
+# one.  An add-on or GitLab volume that is not ours is skipped instead.
+SCRIPT_REAL="$(cd "$SCRIPT_DIR" && pwd -P)"
+
+compose_dir() {
+    local f
+    for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+        [[ -f "$1/$f" ]] && return 0
+    done
+    return 1
+}
+
+# Print "<class>|<name>|<project>|<service>|<checkout folder>" for a container;
+# class is ours, foreign (another live checkout), phantom or plain (not Compose).
+container_class() {
+    local info name proj svc wd cls
+    info="$(docker inspect "$1" --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || echo "$1|||")"
+    IFS='|' read -r name proj svc wd <<< "$info"
+    name="${name#/}"
+    [[ "$proj" == "<no value>" ]] && proj=""
+    [[ "$svc" == "<no value>" ]] && svc=""
+    [[ "$wd" == "<no value>" ]] && wd=""
+    if [[ -z "$wd" ]]; then
+        cls=plain
+    elif [[ -d "$wd" && ( "$wd" -ef "$SCRIPT_DIR" || "$wd" -ef "$SCRIPT_REAL" ) ]]; then
+        cls=ours
+    elif [[ -d "$wd" ]] && compose_dir "$wd"; then
+        cls=foreign
+    else
+        cls=phantom
+    fi
+    printf '%s|%s|%s|%s|%s\n' "$cls" "$name" "$proj" "$svc" "$wd"
+}
+
+# Set VERDICT (remove|foreign) and REASON for an existing volume of the
+# given kind (core, gitlab or addon).
+volume_verdict() {
+    local vol="$1" kind="$2" owner cid cls cname cwd has_ours=false
+    VERDICT=remove
+    REASON=""
+    owner="$(docker volume inspect -f '{{index .Labels "com.nautobot-composer.project"}}' "$vol" 2>/dev/null || true)"
+    [[ "$owner" == "<no value>" ]] && owner=""
+    if [[ -n "$owner" && "$owner" != "$PROJECT_NAME" ]]; then
+        VERDICT=foreign
+        REASON="labelled for project '${owner}'"
+        return 0
+    fi
+    while IFS= read -r cid; do
+        [[ -z "$cid" ]] && continue
+        IFS='|' read -r cls cname _ _ cwd <<< "$(container_class "$cid")"
+        if [[ "$cls" == foreign ]]; then
+            VERDICT=foreign
+            REASON="used by container ${cname} of the checkout at ${cwd}"
+            return 0
+        fi
+        [[ "$cls" == ours ]] && has_ours=true
+    done < <(docker ps -aq --filter "volume=${vol}" 2>/dev/null || true)
+    [[ -n "$owner" ]] && return 0
+    if [[ "$kind" == core && ! -f "$ENV_FILE" && "$has_ours" != true ]]; then
+        VERDICT=foreign
+        REASON="unlabelled, and this checkout has no .env and no container using it"
+    elif [[ "$kind" == gitlab && ",${PREV_PROFILES}," != *,gitlab,* ]]; then
+        VERDICT=foreign
+        REASON="unlabelled, and gitlab is not in this checkout's COMPOSE_PROFILES"
+    fi
+    return 0
+}
+
+REFUSE_NOTES=()   # why a real reset refuses
+REFUSE_HINTS=()   # what resolves it
+SKIP_NOTES=()     # add-on / GitLab volumes left in place, with the reason
+GITLAB_FOREIGN=false
+
+# Another live checkout with the same Compose project name: 'compose down -p
+# <name>' in [1/4] would stop its stack, and the project-prefixed add-on
+# volumes are shared too.
+while IFS= read -r cid; do
+    [[ -z "$cid" ]] && continue
+    IFS='|' read -r cls cname _ _ cwd <<< "$(container_class "$cid")"
+    if [[ "$cls" == foreign ]]; then
+        REFUSE_NOTES+=( "container ${cname} belongs to the checkout at ${cwd}, which has the same Compose project name ('${PROJECT_NAME}')" )
+        if [[ ${#REFUSE_HINTS[@]} -eq 0 ]]; then
+            REFUSE_HINTS+=( "Give one of the two checkouts its own COMPOSE_PROJECT_NAME in .env, or run reset.sh from the checkout you mean to reset." )
+        fi
+    fi
+done < <(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT_NAME}" 2>/dev/null || true)
+
+# Core and add-on volumes (ALL_VOLUMES holds the candidates so far).  A volume
+# that does not exist stays listed ([2/4] reports it as not found).
+CANDIDATE_VOLUMES=( "${ALL_VOLUMES[@]}" )
+ALL_VOLUMES=()
+for vol in "${CANDIDATE_VOLUMES[@]}"; do
+    if ! docker volume inspect "$vol" &>/dev/null; then
+        ALL_VOLUMES+=( "$vol" )
+        continue
+    fi
+    kind=addon
+    [[ " ${CORE_VOLUMES[*]} " == *" ${vol} "* ]] && kind=core
+    volume_verdict "$vol" "$kind"
+    if [[ "$VERDICT" == remove ]]; then
+        ALL_VOLUMES+=( "$vol" )
+    elif [[ "$kind" == core ]]; then
+        REFUSE_NOTES+=( "${vol} — ${REASON}" )
+        if [[ "$REASON" == labelled* ]]; then
+            REFUSE_HINTS+=( "If ${vol} really is this checkout's (its folder was renamed, or COMPOSE_PROJECT_NAME changed), remove it yourself: docker volume rm ${vol}" )
+        fi
+    else
+        SKIP_NOTES+=( "${vol} — skipped (${REASON})" )
+    fi
+done
+
+# GitLab: all three or none — a partly wiped GitLab does not start.
+if [[ "$KEEP_GITLAB" != true ]]; then
+    GL_TAKE=()
+    for vol in "${GITLAB_VOLUMES[@]}"; do
+        if ! docker volume inspect "$vol" &>/dev/null; then
+            GL_TAKE+=( "$vol" )
+            continue
+        fi
+        volume_verdict "$vol" gitlab
+        if [[ "$VERDICT" == remove ]]; then
+            GL_TAKE+=( "$vol" )
+        else
+            GITLAB_FOREIGN=true
+            SKIP_NOTES+=( "${vol} — skipped (${REASON})" )
+        fi
+    done
+    if [[ "$GITLAB_FOREIGN" == true ]]; then
+        for vol in ${GL_TAKE[@]+"${GL_TAKE[@]}"}; do
+            if docker volume inspect "$vol" &>/dev/null; then
+                SKIP_NOTES+=( "${vol} — skipped (kept with the other GitLab volumes)" )
+            fi
+        done
+    else
+        ALL_VOLUMES+=( ${GL_TAKE[@]+"${GL_TAKE[@]}"} )
+    fi
+fi
+
+if [[ ${#REFUSE_NOTES[@]} -gt 0 ]]; then
+    {
+        echo ""
+        if [[ "$DRY_RUN" == true ]]; then
+            echo "A real reset would REFUSE: it would touch another checkout's stack."
+        else
+            echo "REFUSING: this reset would touch another checkout's stack."
+        fi
+        for note in "${REFUSE_NOTES[@]}"; do
+            echo "  - ${note}"
+        done
+        echo ""
+        echo "  This checkout: ${SCRIPT_DIR} (Compose project '${PROJECT_NAME}')."
+        echo "  Run reset.sh from the checkout that owns the stack.  Nothing was changed."
+        for hint in ${REFUSE_HINTS[@]+"${REFUSE_HINTS[@]}"}; do
+            echo "  ${hint}"
+        done
+    } >&2
+    if [[ "$DRY_RUN" == true ]]; then
+        exit 0
+    fi
+    exit 1
+fi
+
+# The removal plan, for the confirmation prompts below.
+print_volume_plan() {
+    echo "  - These Docker volumes:"
+    for vol in "${ALL_VOLUMES[@]}"; do
+        echo "      $vol"
+    done
+    if [[ ${#SKIP_NOTES[@]} -gt 0 ]]; then
+        echo "  NOT these volumes:"
+        for note in "${SKIP_NOTES[@]}"; do
+            echo "      $note"
+        done
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # Read NAUTOBOT_ENV from .env (default: lab) for the environment-tier guard
@@ -425,6 +623,7 @@ case "$NAUTOBOT_ENV_VALUE" in
             echo "==========================================="
             echo ""
             echo "All Nautobot data and the .env file will be permanently destroyed."
+            print_volume_plan
             echo ""
             printf 'Type %q to confirm: ' "$NAUTOBOT_ENV_VALUE"
             read -r confirm
@@ -456,37 +655,6 @@ if [[ "$ALLOW_PROD_DESTROY" == true && "$NAUTOBOT_ENV_VALUE" != "staging" && "$N
 fi
 
 # ---------------------------------------------------------------------------
-# GitLab volume ownership
-# ---------------------------------------------------------------------------
-# gitlab_config/logs/data are external volumes with generic names that
-# another project on this host may own.  Remove one only when it carries this
-# project's label, or — unlabelled, i.e. created before setup.sh labelled its
-# volumes — when gitlab is in this project's COMPOSE_PROFILES.  A volume that
-# does not exist is listed anyway (phase 2 reports it as not found).
-GITLAB_SKIP_NOTES=()
-if [[ "$KEEP_GITLAB" != true ]]; then
-    for vol in "${GITLAB_VOLUMES[@]}"; do
-        if ! docker volume inspect "$vol" &>/dev/null; then
-            ALL_VOLUMES+=( "$vol" )
-            continue
-        fi
-        owner="$(docker volume inspect -f '{{index .Labels "com.nautobot-composer.project"}}' "$vol" 2>/dev/null || true)"
-        [[ "$owner" == "<no value>" ]] && owner=""
-        if [[ -n "$owner" ]]; then
-            if [[ "$owner" == "$PROJECT_NAME" ]]; then
-                ALL_VOLUMES+=( "$vol" )
-            else
-                GITLAB_SKIP_NOTES+=( "$vol — skipped (belongs to project '${owner}')" )
-            fi
-        elif [[ ",${PREV_PROFILES}," == *,gitlab,* ]]; then
-            ALL_VOLUMES+=( "$vol" )
-        else
-            GITLAB_SKIP_NOTES+=( "$vol — skipped (unlabelled, and gitlab is not in this project's COMPOSE_PROFILES; if it is this project's: docker volume rm $vol)" )
-        fi
-    done
-fi
-
-# ---------------------------------------------------------------------------
 # Confirmation (lab tier only — non-lab uses the env-name prompt above)
 # ---------------------------------------------------------------------------
 
@@ -497,19 +665,10 @@ if [[ "$FORCE" != true && "$DRY_RUN" != true ]]; then
     echo ""
     echo "This will permanently destroy:"
     echo "  - All running Nautobot containers"
-    echo "  - Any container still attached to this project's volumes —"
-    echo "    even from a different Compose project (force-removed; except"
-    echo "    kept add-ons, and other projects' containers on GitLab volumes)"
-    echo "  - These Docker volumes:"
-    for vol in "${ALL_VOLUMES[@]}"; do
-        echo "      $vol"
-    done
-    if [[ ${#GITLAB_SKIP_NOTES[@]} -gt 0 ]]; then
-        echo "  NOT these GitLab volumes:"
-        for note in "${GITLAB_SKIP_NOTES[@]}"; do
-            echo "      $note"
-        done
-    fi
+    echo "  - Any container still attached to the volumes below, including"
+    echo "    leftovers of deleted clones (force-removed; never kept add-ons, another"
+    echo "    checkout's containers, or other projects' containers on GitLab volumes)"
+    print_volume_plan
     if [[ "$KEEP_ENV" != true ]]; then
         echo "  - The .env file (secrets, passwords, API tokens)"
     fi
@@ -692,8 +851,9 @@ if [[ "$KEEP_GITLAB" == true ]]; then
     for vol in "${GITLAB_VOLUMES[@]}"; do
         echo "  $vol — kept (--keep-gitlab)"
     done
-elif [[ ${#GITLAB_SKIP_NOTES[@]} -gt 0 ]]; then
-    for note in "${GITLAB_SKIP_NOTES[@]}"; do
+fi
+if [[ ${#SKIP_NOTES[@]} -gt 0 ]]; then
+    for note in "${SKIP_NOTES[@]}"; do
         echo "  $note"
     done
 fi
@@ -723,7 +883,15 @@ echo "[3/4] Removing .env file..."
 # PREV_PROFILES was read from .env at the top, before it is deleted, so
 # --rebuild can re-enable the same add-ons via setup.sh --with-* flags.
 SETUP_PROFILE_ARGS=()
-[[ ",${PREV_PROFILES}," == *,gitlab,*         ]] && SETUP_PROFILE_ARGS+=( --with-gitlab )
+if [[ ",${PREV_PROFILES}," == *,gitlab,* ]]; then
+    if [[ "$GITLAB_FOREIGN" == true ]]; then
+        # setup.sh would start GitLab on the volumes another checkout owns.
+        echo "  Note: GitLab volumes belong to another checkout, so --rebuild leaves the"
+        echo "        gitlab add-on off.  Enable it later with: ./setup.sh --with-gitlab"
+    else
+        SETUP_PROFILE_ARGS+=( --with-gitlab )
+    fi
+fi
 [[ ",${PREV_PROFILES}," == *,firmware,*       ]] && SETUP_PROFILE_ARGS+=( --with-firmware )
 [[ ",${PREV_PROFILES}," == *,answer-service,* ]] && SETUP_PROFILE_ARGS+=( --with-answer-service )
 [[ ",${PREV_PROFILES}," == *,tacacs,*         ]] && SETUP_PROFILE_ARGS+=( --with-tacacs )
