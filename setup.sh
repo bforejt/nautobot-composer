@@ -776,8 +776,11 @@ check_bind_file_readable() {
 
 # Keep only the PEM certificate blocks of a stream (drops bag attributes,
 # text dumps, keys and CR characters).
+UTF8_BOM="$(printf '\357\273\277')"
 pem_certs_only() {
-    tr -d '\r' | awk '/-----BEGIN CERTIFICATE-----/ {p=1} p {print} /-----END CERTIFICATE-----/ {p=0}'
+    LC_ALL=C sed "1s/^${UTF8_BOM}//" | tr -d '\r' \
+        | awk '{ gsub(/-----END CERTIFICATE-----/, "-----END CERTIFICATE-----\n"); print }' \
+        | awk '/-----BEGIN CERTIFICATE-----/ {p=1} p && NF {print} /-----END CERTIFICATE-----/ {p=0}'
 }
 
 # $1 (any common certificate encoding) -> $2 (PEM certificates).
@@ -797,17 +800,22 @@ cert_to_pem() {
 # $1 -> $2 (unencrypted PEM key).  0 ok, 2 passphrase-protected, 3 not a
 # key (a certificate or a certificate request), 1 unreadable.
 key_to_pem() {
-    if grep -q -- 'ENCRYPTED' "$1" 2>/dev/null; then
+    if grep -qE -- '^(-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED)' "$1" 2>/dev/null; then
         return 2
     fi
-    if ! grep -q -- 'PRIVATE KEY-----' "$1" 2>/dev/null \
-       && grep -qE -- '-----BEGIN (CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST)-----' "$1" 2>/dev/null; then
+    if grep -q -- 'PRIVATE KEY-----' "$1" 2>/dev/null; then
+        # PEM text: drop a byte-order mark and Windows line endings first.
+        LC_ALL=C sed "1s/^${UTF8_BOM}//" "$1" | tr -d '\r' > "$2.in"
+        openssl pkey -in "$2.in" -passin pass: -out "$2" 2>/dev/null && { rm -f "$2.in"; return 0; }
+        rm -f "$2.in"
+        return 1
+    fi
+    if grep -qE -- '-----BEGIN (CERTIFICATE|TRUSTED CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST)-----' "$1" 2>/dev/null; then
         return 3
     fi
-    if openssl pkey -in "$1" -passin pass: -out "$2" 2>/dev/null \
-       || openssl pkey -inform DER -in "$1" -passin pass: -out "$2" 2>/dev/null; then
-        return 0
-    fi
+    openssl pkey -inform DER -in "$1" -passin pass: -out "$2" 2>/dev/null && return 0
+    # Binary (DER) key that is passphrase-protected (PKCS#8 encryption).
+    openssl asn1parse -inform DER -in "$1" 2>/dev/null | grep -qiE 'PBES2|pbeWith|pkcs5' && return 2
     return 1
 }
 
@@ -837,13 +845,60 @@ san_covers() {
     esac
 }
 
-# cert_check CERT KEY CHAIN OUTDIR: check a pair and write the version uWSGI
+# The image the nautobot container runs (or, before the first start, its
+# cached base image); empty if neither is here.
+cert_check_image() {
+    local img t
+    img="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    if [[ -z "$img" ]]; then
+        t="$(env_value NAUTOBOT_VERSION)"
+        if [[ -n "$t" ]] && docker image inspect "networktocode/nautobot:${t}" &>/dev/null; then
+            img="networktocode/nautobot:${t}"
+        fi
+    fi
+    printf '%s' "$img"
+}
+
+# Load the pair with the TLS library inside the Nautobot image — the one
+# uWSGI uses — which also enforces its security level (e.g. it rejects RSA
+# keys under 2048 bits, and the 2.4 image SHA-1 signatures) where the
+# host's openssl may not.  0 loads, 1 rejected (reason printed), 2 no image
+# here to test with.
+cert_load_check() {
+    local img out
+    img="$(cert_check_image)"
+    [[ -n "$img" ]] || return 2
+    if out="$(docker run --rm --network none --user 0 --entrypoint python \
+            -v "$1:/c/crt:ro" -v "$2:/c/key:ro" "$img" -c '
+import ssl, sys
+try:
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("/c/crt", "/c/key")
+except Exception as e:
+    print(e)
+    sys.exit(1)' 2>&1)"; then
+        echo "  OK    Nautobot's TLS library loads the pair"
+        return 0
+    fi
+    echo "  FAIL  Nautobot's TLS library (what uWSGI uses) rejects the pair:"
+    echo "          ${out}"
+    case "$out" in
+        *KEY_TOO_SMALL*|*"key too small"*)
+            echo "        The key is too short: RSA needs at least 2048 bits.  Create a new key"
+            echo "        and request (CSR) and have the certificate re-issued." ;;
+        *MD_TOO_WEAK*|*"md too weak"*)
+            echo "        The certificate is signed with an outdated algorithm (e.g. SHA-1);"
+            echo "        ask the CA to re-issue it with SHA-256." ;;
+    esac
+    return 1
+}
+
+# cert_check CERT KEY CHAIN OUTDIR [ro]: check a pair and write the version uWSGI
 # wants to OUTDIR/nautobot.crt (leaf first, then the intermediates) and
 # OUTDIR/nautobot.key.  CHAIN may be empty.  Prints what it finds; returns
 # non-zero if uWSGI could not serve the pair.
 cert_check() {
-    local crt="$1" key="$2" chain="$3" out="$4" work="$4/work"
-    local n i leaf="" rc bad=0 f sub iss cur next url sans host hosts covered
+    local crt="$1" key="$2" chain="$3" out="$4" ro="${5:-}" work="$4/work"
+    local n i leaf="" rc f sub iss cur next url sans host hosts covered steps root
     mkdir -p "$work"
 
     # Certificate(s)
@@ -853,11 +908,14 @@ cert_check() {
     if ! cert_to_pem "$crt" "$work/in.pem"; then
         if grep -q -- 'PRIVATE KEY-----' "$crt" 2>/dev/null; then
             echo "  FAIL  ${crt} holds a private key, not a certificate — are the two files swapped?"
+        elif grep -q -- '-----BEGIN TRUSTED CERTIFICATE-----' "$crt" 2>/dev/null; then
+            echo "  FAIL  ${crt} is in OpenSSL's 'trusted certificate' layout.  Convert it first:"
+            echo "          openssl x509 -in ${crt} -out plain.crt"
         else
             echo "  FAIL  ${crt} is not a certificate openssl can read (PEM, DER or PKCS#7)."
             echo "        A .pfx / .p12 bundle holds both halves; extract them with:"
-            echo "          openssl pkcs12 -in bundle.pfx -clcerts -nokeys -out nautobot.crt"
-            echo "          openssl pkcs12 -in bundle.pfx -nocerts -nodes -out nautobot.key"
+            echo "          openssl pkcs12 -in bundle.pfx -nodes -out bundle.pem   (asks for its password)"
+            echo "          ./setup.sh --cert bundle.pem bundle.pem"
         fi
         return 1
     fi
@@ -904,7 +962,15 @@ cert_check() {
     for (( i = 1; i <= n; i++ )); do
         [[ "$i" == "$leaf" ]] || cat "$work/c$i.pem" >> "$out/nautobot.crt"
     done
-    [[ "$leaf" == 1 ]] || echo "  NOTE  your certificate was not first in the file; it is put first."
+    if [[ "$leaf" != 1 ]]; then
+        if [[ -n "$ro" ]]; then
+            echo "  FAIL  your certificate is not first in the file; uWSGI needs it first."
+            echo "        './setup.sh --cert' (no files) rewrites the file in the right order."
+            return 1
+        else
+            echo "  NOTE  your certificate was not first in the file; it is put first."
+        fi
+    fi
     echo "  OK    key matches the certificate: $(cert_subject "$work/c$leaf.pem")"
     echo "        issued by $(cert_issuer "$work/c$leaf.pem")"
 
@@ -937,9 +1003,11 @@ cert_check() {
         else
             # Walk up through the certificates in the file.
             cur="$work/c$leaf.pem"
-            while :; do
+            steps=0
+            root=false
+            while (( steps++ < n )); do     # bounded: CAs can cross-sign each other
                 iss="$(cert_issuer "$cur")"
-                [[ "$iss" == "$(cert_subject "$cur")" ]] && break   # reached a root
+                [[ "$iss" == "$(cert_subject "$cur")" ]] && { root=true; break; }
                 next=""
                 for (( i = 1; i <= n; i++ )); do
                     [[ "$work/c$i.pem" != "$cur" && "$(cert_subject "$work/c$i.pem")" == "$iss" ]] && { next="$work/c$i.pem"; break; }
@@ -947,14 +1015,20 @@ cert_check() {
                 [[ -n "$next" ]] || break
                 cur="$next"
             done
-            if [[ "$iss" != "$(cert_subject "$cur")" ]]; then
+            if [[ "$root" == false && "$cur" == "$work/c$leaf.pem" ]]; then
                 url="$(openssl x509 -in "$cur" -noout -text 2>/dev/null | sed -n 's/.*CA Issuers - URI:[[:space:]]*//p' | head -1)"
-                echo "  WARN  the file has no certificate for the CA that issued $([[ "$cur" == "$work/c$leaf.pem" ]] && echo "yours" || echo "the last one in it"):"
+                echo "  WARN  the file has only your certificate, not the CA certificate that issued it:"
                 echo "          ${iss}"
-                echo "        Unless that is a root CA your clients already trust, browsers (and"
-                echo "        API clients) report an incomplete chain.  Get the CA's intermediate"
-                echo "        certificate (your CA's download page${url:+, or ${url}}) and add it:"
-                echo "          ./setup.sh --cert CERT KEY --cert-chain intermediate.crt"
+                echo "        Clients other than browsers (scripts, API clients, other servers)"
+                echo "        will then fail with \"unable to get local issuer certificate\".  Get the"
+                echo "        CA's intermediate certificate (your CA's download page${url:+, or ${url}})"
+                echo "        and add it:  ./setup.sh --cert CERT KEY --cert-chain intermediate.crt"
+                echo "        (Only skip this if that CA is itself a root your clients trust.)"
+            elif [[ "$root" == false ]]; then
+                echo "  OK    chain includes the CA certificate(s); it ends below the root:"
+                echo "          ${iss}"
+                echo "        That is normal when the root is your organisation's (or a public) root"
+                echo "        CA that clients already trust — this host just doesn't."
             else
                 echo "  OK    chain complete up to a root in the file (not trusted by this host —"
                 echo "        normal for a private / enterprise CA your clients trust)"
@@ -972,6 +1046,7 @@ cert_check() {
         hosts="$(env_value NAUTOBOT_ALLOWED_HOSTS | tr ', ' '\n\n' | grep -v '^$' || true)"
         while IFS= read -r host; do
             [[ -z "$host" || "$host" == '*' || "$host" == .* || "$host" == localhost || "$host" == 127.0.0.1 ]] && continue
+            [[ "$host" == *:* || "$host" == \[* ]] && continue     # IPv6: not compared
             covered=false
             while IFS= read -r f; do
                 san_covers "$host" "$f" && { covered=true; break; }
@@ -1020,42 +1095,90 @@ if [[ "$CERT_MODE" == true ]]; then
     else
         echo "  Checking ${CERT_SRC} and ${CERT_KEY_SRC} ..."
     fi
-    CERT_STAGE="$(mktemp -d)"
+    mkdir -p "$CERTS_HOST_DIR"
+    if [[ ! -w "$CERTS_HOST_DIR" ]]; then
+        echo "ERROR: ${CERTS_HOST_DIR} is not writable by $(id -un) ($(ls -ld "$CERTS_HOST_DIR"))." >&2
+        echo "       It was probably created by a run as root.  Fix with:" >&2
+        echo "         sudo chown -R $(id -un) '${CERTS_HOST_DIR}'" >&2
+        echo "       then re-run.  Nothing was changed." >&2
+        exit 1
+    fi
+    # Stage inside certs/ (same filesystem for the final mv; a path Docker
+    # Desktop shares), private to this user: it holds the unencrypted key.
+    CERT_UMASK="$(umask)"
+    umask 077
+    CERT_STAGE="$(mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX")"
+    trap 'rm -rf "$CERT_STAGE"' EXIT
     if ! cert_check "$CERT_SRC" "$CERT_KEY_SRC" "$CERT_CHAIN_SRC" "$CERT_STAGE"; then
-        rm -rf "$CERT_STAGE"
         echo "" >&2
         echo "ERROR: this pair cannot be served; nothing was changed." >&2
         exit 1
     fi
+    cert_load_check "$CERT_STAGE/nautobot.crt" "$CERT_STAGE/nautobot.key" && rc=0 || rc=$?
+    if [[ "$rc" == 1 ]]; then
+        echo "" >&2
+        echo "ERROR: this pair cannot be served; nothing was changed." >&2
+        exit 1
+    elif [[ "$rc" == 2 ]]; then
+        echo "  NOTE  no Nautobot image here yet to test the pair with; it is loaded when"
+        echo "        Nautobot first starts."
+    fi
 
-    # Install: the old pair is kept as *.previous; a directory Docker made
-    # at a missing mount source is removed (it is empty).
-    mkdir -p "$CERTS_HOST_DIR"
+    # Recreating nautobot (below) also deploys anything pending for it.  A
+    # rebuilt image not yet running is a version change: leave that to
+    # --upgrade, with its backup, rather than slip it in with a certificate.
+    # A stopped stack is left stopped (and needs none of this).
+    CERT_LIVE=true
+    if [[ -z "$(run_compose ps -q 2>/dev/null || true)" || -z "$(run_compose ps -a -q nautobot 2>/dev/null || true)" ]]; then
+        CERT_LIVE=false
+    fi
+    CERT_RUN_ID="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    CERT_REF="$(docker inspect -f '{{.Config.Image}}' nautobot 2>/dev/null || true)"
+    if [[ "$CERT_LIVE" == true && -n "$CERT_RUN_ID" && -n "$CERT_REF" ]]; then
+        CERT_NEW_ID="$(docker image inspect -f '{{.Id}}' "$CERT_REF" 2>/dev/null || true)"
+        if [[ -n "$CERT_NEW_ID" && "$CERT_NEW_ID" != "$CERT_RUN_ID" ]]; then
+            echo "ERROR: a rebuilt Nautobot image (${CERT_REF}) is built but not running yet." >&2
+            echo "       Restarting nautobot for the certificate would deploy it as well.  Deploy" >&2
+            echo "       it first (./setup.sh --upgrade, or docker compose up -d), then re-run" >&2
+            echo "       --cert.  Nothing was changed." >&2
+            exit 1
+        fi
+    fi
+
+    # Install.  A directory Docker made at a missing mount source is
+    # removed (it is empty).  The pair being replaced is kept as *.previous
+    # — unless it is the same certificate (e.g. re-run to add the chain),
+    # so the previous *working* pair is not lost.
     for f in "$CERT_FILE" "$CERT_KEY"; do
         if [[ -d "$f" ]] && ! rmdir "$f" 2>/dev/null; then
-            rm -rf "$CERT_STAGE"
             echo "ERROR: ${f} is a directory (Docker creates one when the stack starts before" >&2
             echo "       setup.sh) and could not be removed.  Remove it, then re-run." >&2
             exit 1
         fi
     done
+    cert_fp() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//'; }
     if [[ -s "$CERT_FILE" && -s "$CERT_KEY" ]] \
-       && ! { cmp -s "$CERT_STAGE/nautobot.crt" "$CERT_FILE" && cmp -s "$CERT_STAGE/nautobot.key" "$CERT_KEY"; }; then
-        cp -p "$CERT_FILE" "${CERT_FILE}.previous"
-        cp -p "$CERT_KEY" "${CERT_KEY}.previous"
+       && [[ "$(cert_fp "$CERT_FILE")" != "$(cert_fp "$CERT_STAGE/nautobot.crt")" ]]; then
+        if ! { cp "$CERT_FILE" "${CERT_FILE}.previous" && cp "$CERT_KEY" "${CERT_KEY}.previous"; }; then
+            echo "ERROR: could not keep the current pair as *.previous; nothing was changed." >&2
+            exit 1
+        fi
         echo "  Previous pair kept as certs/nautobot.crt.previous and certs/nautobot.key.previous"
     fi
-    cp "$CERT_STAGE/nautobot.crt" "${CERT_FILE}.new"
-    cp "$CERT_STAGE/nautobot.key" "${CERT_KEY}.new"
-    mv -f "${CERT_FILE}.new" "$CERT_FILE"
-    mv -f "${CERT_KEY}.new" "$CERT_KEY"
-    rm -rf "$CERT_STAGE"
-    fix_cert_perms
-    if check_bind_file_readable "$CERT_KEY" && check_bind_file_readable "$CERT_FILE"; then
+    if ! { mv -f "$CERT_STAGE/nautobot.crt" "$CERT_FILE" && mv -f "$CERT_STAGE/nautobot.key" "$CERT_KEY"; }; then
+        echo "ERROR: could not write certs/nautobot.crt / nautobot.key ($(ls -l "$CERTS_HOST_DIR" | tail -n +2 | tr '\n' ';'))." >&2
+        exit 1
+    fi
+    umask "$CERT_UMASK"
+    CERT_GO_BACK=""
+    [[ -s "${CERT_FILE}.previous" ]] && CERT_GO_BACK="./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous"
+    if fix_cert_perms && check_bind_file_readable "$CERT_KEY" && check_bind_file_readable "$CERT_FILE"; then
         echo "  Installed certs/nautobot.crt and certs/nautobot.key (readable by the container user)"
     else
-        echo "ERROR: the container user (UID ${NAUTOBOT_UID}) cannot read the new files: $(ls -l "$CERT_KEY")" >&2
+        echo "ERROR: the new files are in place, but the container user (UID ${NAUTOBOT_UID}) cannot" >&2
+        echo "       read them: $(ls -l "$CERT_KEY")" >&2
         echo "       On SELinux-enforcing hosts: sudo chcon -Rt container_file_t '${CERTS_HOST_DIR}'" >&2
+        echo "       Then re-run: ./setup.sh --cert" >&2
         exit 1
     fi
 
@@ -1063,14 +1186,17 @@ if [[ "$CERT_MODE" == true ]]; then
     # mounts follow the replaced files only into a new container — so
     # recreate nautobot alone.  No rebuild: nothing about certificates is in
     # the image.
-    if [[ -z "$(run_compose ps -q nautobot 2>/dev/null || true)" ]]; then
+    if [[ "$CERT_LIVE" == false ]]; then
         echo ""
         echo "Done.  The stack is not running; Nautobot serves the certificate when it starts."
         exit 0
     fi
     echo ""
     echo "Restarting the nautobot container with the new certificate..."
-    run_compose up -d --force-recreate --no-deps nautobot
+    if ! run_compose up -d --force-recreate --no-deps nautobot; then
+        echo "ERROR: could not restart nautobot (see above).${CERT_GO_BACK:+  To go back: ${CERT_GO_BACK}}" >&2
+        exit 1
+    fi
     if [[ ${#COMPOSE_FILES[@]} -gt 2 ]]; then
         echo ""
         echo "Done.  docker-compose.override.yml is in use: if it puts a proxy such as"
@@ -1078,15 +1204,22 @@ if [[ "$CERT_MODE" == true ]]; then
         exit 0
     fi
     # Confirm port 443 serves the new certificate (Nautobot first runs its
-    # startup checks, which can take a few minutes).
-    CERT_WANT="$(openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 | sed 's/.*=//')"
+    # startup checks, which can take a few minutes).  Stop early if the
+    # container is crash-looping.
+    CERT_WANT="$(cert_fp "$CERT_FILE")"
     echo "  Waiting for https://localhost/ to serve it (up to 5 minutes)..."
     CERT_DEADLINE=$(( $(date +%s) + 300 ))
     CERT_GOT=""
+    CERT_STATE=""
     while (( $(date +%s) < CERT_DEADLINE )); do
         CERT_GOT="$(openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null \
             | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//' || true)"
         [[ "$CERT_GOT" == "$CERT_WANT" ]] && break
+        CERT_STATE="$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' nautobot 2>/dev/null || true)"
+        case "$CERT_STATE" in
+            running\ 0|"") ;;
+            *) break ;;      # restarting, exited, or restarted at least once
+        esac
         sleep 5
     done
     if [[ "$CERT_GOT" == "$CERT_WANT" ]]; then
@@ -1095,12 +1228,13 @@ if [[ "$CERT_MODE" == true ]]; then
         echo "Done.  Browse to https://<a name in the certificate>/"
         exit 0
     fi
-    echo "ERROR: port 443 does not serve the new certificate after 5 minutes.  Recent log lines:" >&2
-    run_compose logs --tail 200 nautobot 2>&1 | grep -iE 'ssl|cert|key|error' | tail -15 >&2 || true
-    if [[ -s "${CERT_FILE}.previous" ]]; then
-        echo "  To go back to the previous pair:" >&2
-        echo "    ./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous" >&2
+    if [[ -n "$CERT_STATE" && "$CERT_STATE" != "running 0" ]]; then
+        echo "ERROR: the nautobot container is not staying up (${CERT_STATE% *}, restarts: ${CERT_STATE##* }).  Recent log lines:" >&2
+    else
+        echo "ERROR: port 443 does not serve the new certificate after 5 minutes.  Recent log lines:" >&2
     fi
+    run_compose logs --tail 200 nautobot 2>&1 | grep -iE 'ssl|cert|key|error' | tail -15 >&2 || true
+    [[ -n "$CERT_GO_BACK" ]] && echo "  To go back to the previous pair:  ${CERT_GO_BACK}" >&2
     exit 1
 fi
 
@@ -1347,6 +1481,16 @@ if [[ -n "$SSO_BACKEND" ]]; then
         echo "       or run with --without-sso, then re-run.  Nothing was changed." >&2
         exit 1
     fi
+fi
+
+# Web certificate pre-check: half a pair in certs/ would stop the run at
+# [6/7] (setup.sh never generates over it), so refuse before writing.
+if [[ ( -s "$CERT_FILE" && ! -s "$CERT_KEY" ) || ( -s "$CERT_KEY" && ! -s "$CERT_FILE" ) ]] \
+   && [[ ! -d "$CERT_FILE" && ! -d "$CERT_KEY" ]]; then
+    echo "ERROR: only one of certs/nautobot.crt and certs/nautobot.key is present.  Install" >&2
+    echo "       the pair with './setup.sh --cert CERT KEY', or remove the lone file to get a" >&2
+    echo "       self-signed pair.  Nothing was changed." >&2
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -2348,10 +2492,24 @@ for f in "$CERT_FILE" "$CERT_KEY"; do
 done
 if [[ -s "$CERT_FILE" && -s "$CERT_KEY" ]]; then
     echo "  Web TLS cert present (certs/nautobot.crt) — leaving it untouched."
-    if [[ "$(cert_subject "$CERT_FILE")" != "$(cert_issuer "$CERT_FILE")" ]]; then
-        # A CA-issued pair: check what uWSGI needs, read-only.
-        CERT_STAGE="$(mktemp -d)"
-        CERT_REPORT="$(cert_check "$CERT_FILE" "$CERT_KEY" "" "$CERT_STAGE" 2>&1)" && rc=0 || rc=$?
+    # Anything but the self-signed pair setup.sh generates (CN=localhost)
+    # is checked, read-only: the files as they are on disk are what uWSGI
+    # loads, so a pair that only works after --cert rewrites it is flagged.
+    if ! [[ "$(cert_subject "$CERT_FILE")" =~ CN\ ?=\ ?localhost$ \
+            && "$(cert_subject "$CERT_FILE")" == "$(cert_issuer "$CERT_FILE")" ]]; then
+        CERT_STAGE="$(umask 077; mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX" 2>/dev/null || mktemp -d)"
+        CERT_REPORT="$(cert_check "$CERT_FILE" "$CERT_KEY" "" "$CERT_STAGE" ro 2>&1)" && rc=0 || rc=$?
+        if [[ "$rc" == 0 ]]; then
+            CERT_REPORT="${CERT_REPORT}
+$(cert_load_check "$CERT_FILE" "$CERT_KEY" 2>&1)" && rc=0 || rc=$?
+            [[ "$rc" == 2 ]] && rc=0
+            if [[ "$rc" == 0 ]] && ! { cmp -s "$CERT_STAGE/nautobot.crt" "$CERT_FILE" \
+                    && LC_ALL=C head -1 "$CERT_KEY" | grep -qE '^-----BEGIN [A-Z ]*PRIVATE KEY-----$' \
+                    && ! LC_ALL=C grep -q "$(printf '\r')" "$CERT_KEY"; }; then
+                CERT_REPORT="${CERT_REPORT}
+  NOTE  './setup.sh --cert' (no files) would rewrite them in the plain PEM layout uWSGI reads."
+            fi
+        fi
         rm -rf "$CERT_STAGE"
         printf '%s\n' "$CERT_REPORT" | sed 's/^/  /'
         if [[ "$rc" != 0 ]]; then

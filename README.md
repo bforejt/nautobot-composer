@@ -536,7 +536,7 @@ Nautobot's web UI is HTTPS-only (host `443` → container `8443`), served direct
 ./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key
 ```
 
-That one command checks the pair, installs it in `certs/`, restarts only the `nautobot` container, and waits until port 443 serves it. No rebuild is ever needed: nothing about the certificate is in the image.
+That one command checks the pair, installs it in `certs/`, recreates only the `nautobot` container, and waits until port 443 serves it. No rebuild is ever needed: nothing about the certificate is in the image. (Recreating also applies any `.env` change you made since the last start; if a rebuilt Nautobot image is waiting to be deployed, `--cert` refuses and asks you to deploy it first.)
 
 **What the two files are.** The `.crt` is your certificate: public, it names your server (`nautobot.example.com`) and carries the CA's signature. The `.key` is its private key: secret, created on your side together with the certificate request (CSR), and never sent to the CA. They only work as a pair; a key from a different request doesn't match. uWSGI needs the certificate as PEM text, followed by the CA's *intermediate* certificate(s), and the key as PEM without a passphrase. `--cert` takes care of that: it accepts PEM or DER, PKCS#7 bundles (`.p7b`), Windows line endings, RSA or EC keys in either PEM layout, and writes them out the way uWSGI wants.
 
@@ -548,6 +548,7 @@ That one command checks the pair, installs it in `certs/`, restarts only the `na
 | Key not passphrase-protected | Stops, and prints the `openssl pkey` command that writes an unprotected copy |
 | Key matches the certificate | Stops (a key from another request) |
 | Certificate not expired | Stops; warns if it expires within 30 days |
+| Nautobot's own TLS library loads the pair (run in the Nautobot image) | Stops. Catches what the host's `openssl` allows but uWSGI refuses, such as an RSA key under 2048 bits, or a SHA-1 signature on the 2.4 image |
 | Chain complete | Warns, and names the missing CA certificate and where to get it. Add it with `--cert-chain intermediate.crt` |
 | Names | Lists the names in the certificate, and warns for each `NAUTOBOT_ALLOWED_HOSTS` entry it doesn't cover |
 
@@ -562,9 +563,9 @@ With an internal (enterprise) CA, clients trust your organization's root; the in
 **Other cases:**
 
 - `./setup.sh --cert` with no files re-checks and re-applies the pair already in `certs/`, e.g. after copying files there by hand.
-- The pair it replaces is kept as `certs/nautobot.crt.previous` / `.key.previous`. To go back: `./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous`.
-- A `.pfx` / `.p12` bundle holds both halves behind a password. Extract them first: `openssl pkcs12 -in bundle.pfx -clcerts -nokeys -out nautobot.crt` and `openssl pkcs12 -in bundle.pfx -nocerts -nodes -out nautobot.key`.
-- Every `./setup.sh` run re-checks a CA-issued pair in `certs/` (read-only) and warns if uWSGI couldn't serve it.
+- The pair it replaces is kept as `certs/nautobot.crt.previous` / `.key.previous` (one generation; re-running with the same certificate, e.g. to add `--cert-chain`, keeps the older pair). To go back: `./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous`.
+- A `.pfx` / `.p12` bundle holds the certificate, the CA certificates and the key behind a password. Unpack it into one file (it asks for the password), then give that file as both arguments: `openssl pkcs12 -in bundle.pfx -nodes -out bundle.pem` and `./setup.sh --cert bundle.pem bundle.pem`. Delete `bundle.pem` afterwards: it holds the unprotected key.
+- Every `./setup.sh` run re-checks a CA-issued pair in `certs/` (read-only, as the files are on disk) and warns if uWSGI couldn't serve it.
 
 **How the files are used:** `docker-compose.yml` bind-mounts `certs/nautobot.crt` and `certs/nautobot.key` read-only over uWSGI's certificate paths. uWSGI reads them once at startup, and exits if it can't use them (which takes the web UI down too). That's why `--cert` checks first and then recreates the container. The container runs as UID/GID 999, so `setup.sh` sets the key to mode `640`, group 999. That's what a file copied in with `mv`, `scp` or `rsync` usually lacks, and why copying files by hand used to need a `./setup.sh` run *and* a restart. `setup.sh` generates a self-signed pair on first run (never over half a pair you supplied), so the mount source always exists. The files are gitignored; only `certs/README.md` is tracked. `reset.sh` leaves `certs/` untouched.
 

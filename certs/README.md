@@ -19,8 +19,8 @@ To install a certificate from your CA, don't copy files here by hand. Run:
 # add --cert-chain intermediate.crt if it says the chain is incomplete
 ```
 
-It checks the pair (format, key match, passphrase, expiry, chain, names),
-writes both files in the format uWSGI needs, sets the permissions the
+It checks the pair (format, key match, passphrase, expiry, chain, names, and
+that Nautobot's own TLS library loads it), writes both files in the format uWSGI needs, sets the permissions the
 container user needs (key `640`, group 999), keeps the replaced pair as
 `*.previous`, restarts only the nautobot container, and confirms port 443
 serves the new certificate. No rebuild is needed. See the main README,
