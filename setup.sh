@@ -419,6 +419,22 @@ PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(echo "$PROJECT_DIR" | tr '[:upper:]' '[:
 
 ENV_FILE="${SCRIPT_DIR}/.env"
 
+# Every compose call goes through run_compose, with the same files a plain
+# `docker compose` in this directory would use: docker-compose.yml plus a
+# docker-compose.override.yml (e.g. the production Caddy overlay) when one
+# exists.  Naming only the base file would recreate containers without
+# the overlay (port clash with Caddy, no memory limits).
+COMPOSE_FILES=( -f "${SCRIPT_DIR}/docker-compose.yml" )
+for f in docker-compose.override.yml docker-compose.override.yaml; do
+    if [[ -f "${SCRIPT_DIR}/${f}" ]]; then
+        COMPOSE_FILES+=( -f "${SCRIPT_DIR}/${f}" )
+        break
+    fi
+done
+run_compose() {
+    docker compose "${COMPOSE_FILES[@]}" "$@"
+}
+
 # Volume names — must match the keys in docker-compose.yml volumes section.
 # These are external volumes (external: true), so Compose uses the names as-is
 # with no project prefix.
@@ -710,6 +726,15 @@ fi
 # upgrade of a floating train keeps the floating pin (see below).
 PIN_TAG="$NAUTOBOT_IMAGE_TAG"
 
+# "3.3.1-py3.12" -> "3.3-py3.12": the train an image tag belongs to (a tag
+# without -py, from an old hand-edited .env, gets this run's Python).
+tag_train() {
+    local v="${1%%-py*}" maj min py="-py${PYTHON_VERSION}"
+    [[ "$1" == *-py* ]] && py="-py${1##*-py}"
+    IFS=. read -r maj min _ <<< "$v"
+    printf '%s.%s%s' "$maj" "${min:-}" "$py"
+}
+
 # The Nautobot version the running container reports ("" if unknown).
 running_nautobot_version() {
     local out v
@@ -771,7 +796,12 @@ if [[ "$UPGRADE" == true ]]; then
     # applied when db is recreated, and a new major cannot open the old
     # data directory.
     UP_PG_RUNNING="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' nautobot-db 2>/dev/null | sed -n 's/^PG_MAJOR=//p' | head -1)"
-    UP_PG_COMPOSE="$(sed -n 's/^[[:space:]]*image:[[:space:]]*postgres:\([0-9][0-9]*\).*/\1/p' "${SCRIPT_DIR}/docker-compose.yml" | head -1)"
+    UP_PG_COMPOSE=""
+    for f in "${SCRIPT_DIR}/docker-compose.yml" "${SCRIPT_DIR}/docker-compose.override.yml" "${SCRIPT_DIR}/docker-compose.override.yaml"; do
+        [[ -f "$f" ]] || continue
+        v="$(sed -n 's/^[[:space:]]*image:[[:space:]]*postgres:\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
+        [[ -n "$v" ]] && UP_PG_COMPOSE="$v"      # the override wins, as in Compose
+    done
     if [[ -n "$UP_PG_RUNNING" && -n "$UP_PG_COMPOSE" && "$UP_PG_RUNNING" != "$UP_PG_COMPOSE" ]]; then
         up_refuse "the database runs PostgreSQL ${UP_PG_RUNNING}, but docker-compose.yml now uses ${UP_PG_COMPOSE}." \
             "That is a major-version change, which needs a dump and restore first:" \
@@ -1048,6 +1078,8 @@ if [[ "$UPGRADE" == true ]]; then
     # rollback is a retag rather than a rebuild (the rebuilt apps would not
     # be the same versions).
     UP_ROLLBACK_TAG="pre-upgrade-${UP_FROM}"
+    UP_NB_OLD_ID="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    UP_NB_REF="$(docker inspect -f '{{.Config.Image}}' nautobot 2>/dev/null || true)"
     for c in nautobot nautobot-celery-worker nautobot-celery-beat; do
         up_id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null || true)"
         up_ref="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)"
@@ -1088,16 +1120,30 @@ if [[ "$UPGRADE" == true ]]; then
             done
         fi
         [[ -f "$ENV_FILE" ]] && set_env_var NAUTOBOT_VERSION "$ENV_PIN"
+        echo "  Undone: the Nautobot images and .env (NAUTOBOT_VERSION=${ENV_PIN}) are back on ${UP_FROM}." >&2
         if [[ "$UP_APPS_STOPPED" == true ]]; then
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" start nautobot celery_worker celery_beat || true
+            if run_compose start nautobot celery_worker celery_beat; then
+                echo "  Nautobot and the Celery workers were started again on ${UP_FROM}." >&2
+            else
+                echo "  WARNING: could not start the app containers again.  Start them with:" >&2
+                echo "    docker compose start nautobot celery_worker celery_beat" >&2
+            fi
+        else
+            echo "  The stack was not stopped and still runs ${UP_FROM}." >&2
         fi
-        echo "  Undone: images and .env (NAUTOBOT_VERSION=${ENV_PIN}) are back on ${UP_FROM}," >&2
-        echo "  and the stack runs ${UP_FROM} as before." >&2
+        echo "  Already pulled or rebuilt (PostgreSQL / Valkey patch images, TACACS+ and" >&2
+        echo "  firmware download) are applied at the next 'docker compose up -d'." >&2
     }
     upgrade_on_exit() {
         local rc=$?
         trap - ERR
         set +e
+        # Nautobot not recreated yet (e.g. db/redis failed to come up): the
+        # database was never migrated, so undo instead of advising a restore.
+        if [[ "$UP_PHASE" == migrating && $rc -ne 0 && -n "$UP_NB_OLD_ID" \
+              && "$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)" == "$UP_NB_OLD_ID" ]]; then
+            UP_PHASE=undo
+        fi
         if [[ "$UP_PHASE" == undo ]]; then
             echo "" >&2
             echo "The upgrade stopped before Nautobot ${UP_TO} was started; undoing it..." >&2
@@ -1107,8 +1153,9 @@ if [[ "$UPGRADE" == true ]]; then
             echo "The upgrade did not finish.  Nautobot ${UP_TO} was started on the database," >&2
             echo "so the migrations may have run.  Backups: ${UP_DB_BACKUP}" >&2
             echo "                                         ${UP_MEDIA_BACKUP}" >&2
-            echo "  If Nautobot is still migrating, watch it (docker compose logs -f nautobot);" >&2
-            echo "  once it is healthy, finish with: docker compose up -d" >&2
+            echo "  To go forward: if a container is still starting (Nautobot migrating), watch it" >&2
+            echo "  (docker compose logs -f nautobot); once Nautobot is healthy, finish with:" >&2
+            echo "    docker compose up -d" >&2
             print_rollback >&2
         fi
         exit "$rc"
@@ -2345,17 +2392,27 @@ if [[ "$DO_BUILD" == true ]]; then
         PULL_FLAG="--pull"
         PULL_WHY="fresh base images for the upgrade"
         echo "Pulling the PostgreSQL and Valkey patch images (docker compose pull db redis)..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" pull db redis
+        run_compose pull db redis
         echo ""
-    elif [[ "$VERSION_EXPLICIT" == true && "$NAUTOBOT_IMAGE_TAG" != "$ENV_PIN" ]]; then
-        # -v moves to another train: build on its current release, not a
-        # cached one.  The same train keeps the cached base, so -v alone
-        # never applies a patch upgrade without --upgrade's backup.
+    elif [[ "$(tag_train "$NAUTOBOT_IMAGE_TAG")" != "$(tag_train "$ENV_PIN")" ]]; then
+        # Another train (-v): build on its current release, not a cached
+        # one.  The same train keeps the cached base, so only --upgrade,
+        # with its backup, moves a stack to a newer patch release.
         PULL_FLAG="--pull"
         PULL_WHY="new version"
     elif [[ -n "$SSO_BACKEND" ]]; then
-        PULL_FLAG="--pull"
-        PULL_WHY="SSO is on"
+        # SSO needs a minimum release: refresh only a cached base below it.
+        cached="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' \
+            "networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}" 2>/dev/null || true)"
+        cached="${cached#v}"
+        if [[ -n "$cached" ]] && ! sso_version_supported "$cached"; then
+            PULL_FLAG="--pull"
+            PULL_WHY="the cached ${cached} is below what SSO needs"
+        fi
+    fi
+    if [[ -z "$PULL_FLAG" && -n "$ENV_PIN" ]]; then
+        echo "  (Building on the cached base image; './setup.sh --upgrade' moves to the"
+        echo "   latest patch release, with a backup.)"
     fi
     # The answer service is PULLED at its pin (docker-compose.yml: image +
     # pull_policy missing); its build section is only the registry-unreachable
@@ -2372,24 +2429,39 @@ if [[ "$DO_BUILD" == true ]]; then
         while IFS= read -r svc; do
             [[ -z "$svc" || "$svc" == "answer-service" ]] && continue
             BUILD_SERVICES+=( "$svc" )
-        done < <(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" config --services)
+        done < <(run_compose config --services)
         if [[ ${#BUILD_SERVICES[@]} -gt 0 ]]; then
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${PULL_FLAG} "${BUILD_SERVICES[@]}"
+            run_compose build ${PULL_FLAG} "${BUILD_SERVICES[@]}"
         fi
     else
         echo "Building the Nautobot image (docker compose build${PULL_FLAG:+ ${PULL_FLAG} — ${PULL_WHY}})..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${PULL_FLAG}
+        run_compose build ${PULL_FLAG}
     fi
 fi
 
 if [[ "$DO_START" == true ]]; then
     echo ""
     if [[ "$UPGRADE" == true ]]; then
+        # The new image must carry the target release before anything is
+        # stopped (Docker Hub's floating tag can lag a new patch).
+        if [[ -n "$UP_NB_REF" ]]; then
+            UP_BUILT="$(docker run --rm --network none --entrypoint nautobot-server "$UP_NB_REF" version 2>/dev/null \
+                | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1 || true)"
+            UP_BUILT="${UP_BUILT%%[!0-9.]*}"
+            if [[ -n "$UP_BUILT" && "$UP_BUILT" != "$UP_TO" ]]; then
+                echo "ERROR: the new image carries Nautobot ${UP_BUILT}, not ${UP_TO}." >&2
+                if [[ "$PIN_TAG" != *.*.*-py* ]]; then
+                    echo "       Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
+                    echo "       './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
+                fi
+                exit 1
+            fi
+        fi
         # Stop the app containers, then back up the quiet database: the
         # backup is the exact state the new version migrates from.
         echo "Stopping Nautobot and the Celery workers (docker compose stop)..."
         UP_APPS_STOPPED=true
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" stop nautobot celery_worker celery_beat
+        run_compose stop nautobot celery_worker celery_beat
         echo ""
         echo "Backing up before the upgrade (./backup.sh)..."
         UP_BACKUP_LOG="$(mktemp)"
@@ -2414,10 +2486,10 @@ if [[ "$DO_START" == true ]]; then
         echo "Starting Nautobot ${UP_TO} alone (it runs the database migrations; db and"
         echo "  redis are recreated on their new images)..."
         UP_PHASE=migrating
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d nautobot
+        run_compose up -d nautobot
     else
         echo "Starting the stack (docker compose up -d)..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+        run_compose up -d
     fi
 fi
 
@@ -2433,7 +2505,7 @@ if [[ "$DO_WAIT" == true ]]; then
     deadline=$(($(date +%s) + 900))
     last_status=""
     while true; do
-        cid="$(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" ps -q nautobot 2>/dev/null || true)"
+        cid="$(run_compose ps -q nautobot 2>/dev/null || true)"
         if [[ -z "$cid" ]]; then
             echo "  ERROR: nautobot container not found — did 'compose up -d' succeed?" >&2
             exit 1
@@ -2458,7 +2530,7 @@ if [[ "$DO_WAIT" == true ]]; then
             unhealthy)
                 echo
                 echo "  ERROR: nautobot reported unhealthy.  Recent logs:" >&2
-                docker compose -f "${SCRIPT_DIR}/docker-compose.yml" logs --tail 50 nautobot >&2
+                run_compose logs --tail 50 nautobot >&2
                 exit 1
                 ;;
         esac
@@ -2466,7 +2538,7 @@ if [[ "$DO_WAIT" == true ]]; then
         if [[ $(date +%s) -ge $deadline ]]; then
             echo
             echo "  ERROR: timed out after 15 minutes.  Recent logs:" >&2
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" logs --tail 50 nautobot >&2
+            run_compose logs --tail 50 nautobot >&2
             exit 1
         fi
         sleep 5
@@ -2476,7 +2548,7 @@ fi
 if [[ "$UPGRADE" == true ]]; then
     echo ""
     echo "Starting the rest of the stack (docker compose up -d)..."
-    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+    run_compose up -d
     UP_NOW="$(running_nautobot_version)"
     UP_DOWN=()
     for c in nautobot-celery-worker nautobot-celery-beat; do
