@@ -2,6 +2,15 @@
 
 Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0 through 3.3 and 2.4 via the `setup.sh -v` flag (default: 3.3).
 
+> [!IMPORTANT]
+> **`main` has changed significantly since version 1.0.** We tried to keep it backwards compatible with existing installs, but that is **not guaranteed**.
+>
+> - **To keep using the same code, switch to 1.0** (tag `v1.0.0`) instead of pulling `main`: `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
+> - **`main` always has the latest state.** Before pulling it, take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab environment first. See [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
+> - If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+>
+> Even with those precautions, this software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
+
 ## Stack Components
 
 | Component | Image | Purpose |
