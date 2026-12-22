@@ -716,21 +716,24 @@ running_nautobot_version() {
     out="$(docker exec nautobot nautobot-server version 2>/dev/null || true)"
     v="$(printf '%s\n' "$out" | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1)"
     [[ -n "$v" ]] || v="$(printf '%s\n' "$out" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true)"
-    printf '%s' "${v//[^0-9.]/}"
+    v="${v%%[!0-9.]*}"                    # 3.3.0b2 -> 3.3.0
+    printf '%s' "$v"
 }
 
 # ---------------------------------------------------------------------------
 # Patch upgrade (--upgrade[=X.Y.Z]) — resolve and check; nothing written yet
 # ---------------------------------------------------------------------------
 # Order of the whole upgrade: these checks and the plan; the SSO and Docker
-# Hub checks below, against the exact target; ./backup.sh (abort on
-# failure); tag the running images for rollback; the usual [3/7]-[7/7];
-# pull db/redis and build with --pull (.env is put back if the run stops
-# before the build succeeds); stop the Celery workers and start Nautobot
-# alone, so the migrations run once while no old worker touches the new
-# schema; wait for healthy; start the rest; check the running version.
-UP_ENV_REVERT=""
-UP_STARTED=false
+# Hub checks below, against the exact target; tag the running images for
+# rollback; the usual [3/7]-[7/7]; pull db/redis and build with --pull,
+# all while the old stack keeps serving; stop Nautobot and the Celery
+# workers; ./backup.sh of the now quiet database (nothing is lost between
+# backup and cutover); start Nautobot alone, so the migrations run once
+# while no old worker touches the new schema; wait for healthy; start the
+# rest; check the running version.  Until Nautobot is started on the new
+# image, any failure undoes the run (see upgrade_on_exit).
+UP_PHASE=""        # undo (old stack intact) -> migrating -> done
+UP_APPS_STOPPED=false
 UP_IMAGE_REFS=()
 if [[ "$UPGRADE" == true ]]; then
     up_refuse() {
@@ -755,12 +758,25 @@ if [[ "$UPGRADE" == true ]]; then
     UP_TRAIN="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
     UP_PINNED_PATCH="${BASH_REMATCH[4]}"            # empty = floating train
     UP_PY="${BASH_REMATCH[5]}"
-    for c in nautobot nautobot-db; do
+    # All of them: stopped workers can mean an earlier upgrade did not
+    # finish, and then "the running version" is not the pre-upgrade one.
+    for c in nautobot nautobot-celery-worker nautobot-celery-beat nautobot-db; do
         if ! docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true; then
             up_refuse "container '${c}' is not running.  --upgrade backs up and upgrades a running" \
-                "stack; start it first: docker compose up -d"
+                "stack.  If an earlier --upgrade stopped part way, finish it (docker compose up -d)" \
+                "or roll it back with the steps it printed; otherwise start the stack first."
         fi
     done
+    # A PostgreSQL major change pending in docker-compose.yml would be
+    # applied when db is recreated, and a new major cannot open the old
+    # data directory.
+    UP_PG_RUNNING="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' nautobot-db 2>/dev/null | sed -n 's/^PG_MAJOR=//p' | head -1)"
+    UP_PG_COMPOSE="$(sed -n 's/^[[:space:]]*image:[[:space:]]*postgres:\([0-9][0-9]*\).*/\1/p' "${SCRIPT_DIR}/docker-compose.yml" | head -1)"
+    if [[ -n "$UP_PG_RUNNING" && -n "$UP_PG_COMPOSE" && "$UP_PG_RUNNING" != "$UP_PG_COMPOSE" ]]; then
+        up_refuse "the database runs PostgreSQL ${UP_PG_RUNNING}, but docker-compose.yml now uses ${UP_PG_COMPOSE}." \
+            "That is a major-version change, which needs a dump and restore first:" \
+            "README: Upgrade PostgreSQL (major version)."
+    fi
     UP_FROM="$(running_nautobot_version)"
     if [[ ! "$UP_FROM" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         up_refuse "could not read the running Nautobot version" \
@@ -812,6 +828,10 @@ if [[ "$UPGRADE" == true ]]; then
         PIN_TAG="${UP_TRAIN}-py${UP_PY}"
     else
         PIN_TAG="${UP_TO}-py${UP_PY}"
+        if [[ -z "$UP_PINNED_PATCH" && -z "$UP_LATEST_PATCH" ]]; then
+            echo "  NOTE: Docker Hub's tag list was unavailable, so it is unknown whether"
+            echo "        ${UP_TO} is the latest ${UP_TRAIN} release; .env pins it exactly."
+        fi
     fi
     # The checks below (SSO floor, Docker Hub) judge the exact release.
     NAUTOBOT_VERSION="$UP_TO"
@@ -829,12 +849,16 @@ if [[ "$UPGRADE" == true ]]; then
     if [[ -n "$UP_LATEST_PATCH" && "$UP_TO_PATCH" != "$UP_LATEST_PATCH" ]]; then
         echo "                 (the latest on the ${UP_TRAIN} train is ${UP_TRAIN}.${UP_LATEST_PATCH})"
     fi
-    echo "    1. back up the database and media with ./backup.sh (abort if it fails)"
-    echo "    2. pull PostgreSQL 17.x and Valkey 8.x; rebuild Nautobot and the other"
-    echo "       locally built images on fresh base images (--pull)"
-    echo "    3. stop the Celery workers; start Nautobot alone (it runs the database"
-    echo "       migrations) and wait until it is healthy"
+    echo "    1. pull PostgreSQL / Valkey patch images; rebuild Nautobot and the other"
+    echo "       locally built images on fresh base images (--pull) — the stack keeps"
+    echo "       running meanwhile"
+    echo "    2. stop Nautobot and the Celery workers (a job still running after 10 s"
+    echo "       is stopped), then back up the database and media with ./backup.sh"
+    echo "    3. start Nautobot alone (it runs the database migrations) and wait"
+    echo "       until it is healthy"
     echo "    4. start the rest of the stack and check the running version"
+    echo "    If anything fails before step 3, the run is undone and the old version"
+    echo "    is started again."
     echo "    Not touched: GitLab (needs its own upgrade path and backup), the answer"
     echo "    service (pinned by ANSWER_SERVICE_VERSION), the firmware Filebrowser"
     if [[ "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
@@ -1020,25 +1044,6 @@ if [[ "$UPGRADE" == true ]]; then
         exit 0
     fi
 
-    # Back up before anything is written; a failed backup stops the upgrade.
-    echo ""
-    echo "Backing up before the upgrade (./backup.sh)..."
-    UP_BACKUP_LOG="$(mktemp)"
-    if ! "${SCRIPT_DIR}/backup.sh" 2>&1 | tee "$UP_BACKUP_LOG"; then
-        rm -f "$UP_BACKUP_LOG"
-        echo "ERROR: the backup failed, so the upgrade did not start.  The stack and .env" >&2
-        echo "       were not touched." >&2
-        exit 1
-    fi
-    UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
-    UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
-    rm -f "$UP_BACKUP_LOG"
-    if [[ -z "$UP_DB_BACKUP" || -z "$UP_MEDIA_BACKUP" ]]; then
-        echo "ERROR: backup.sh finished without reporting both a database and a media file," >&2
-        echo "       so the upgrade did not start.  The stack and .env were not touched." >&2
-        exit 1
-    fi
-
     # Keep the running images under a rollback tag: costs no disk, and a
     # rollback is a retag rather than a rebuild (the rebuilt apps would not
     # be the same versions).
@@ -1052,6 +1057,8 @@ if [[ "$UPGRADE" == true ]]; then
         docker tag "$up_id" "${up_repo}:${UP_ROLLBACK_TAG}"
         UP_IMAGE_REFS+=( "${up_repo}:${UP_ROLLBACK_TAG}=${up_ref}" )
     done
+    UP_DB_BACKUP=""
+    UP_MEDIA_BACKUP=""
 
     print_rollback() {
         local r
@@ -1063,26 +1070,50 @@ if [[ "$UPGRADE" == true ]]; then
             done
         fi
         echo "    set NAUTOBOT_VERSION=${UP_FROM}-py${UP_PY} in .env (a later --build then stays on ${UP_FROM})"
-        echo "    ./restore.sh --db-file '${UP_DB_BACKUP}' --media-file '${UP_MEDIA_BACKUP}'"
+        echo "    ./restore.sh --db-file $(printf '%q' "$UP_DB_BACKUP") --media-file $(printf '%q' "$UP_MEDIA_BACKUP")"
         echo "    docker compose up -d"
+        echo "  Restore with the Nautobot containers stopped, as above: started, they"
+        echo "  would migrate the restored database forward again."
     }
-    # Until the new images are built, a stopped run puts the old pin back in
-    # .env (the old containers are still running).  After that, it prints
-    # the rollback steps.
+    # Undo: point the image tags back at the old images, put the old pin back
+    # in .env, and restart the app containers if this run stopped them (they
+    # were never recreated, so 'start' brings back the old version).  The
+    # PostgreSQL / Valkey patch images already pulled are used at the next
+    # recreate of db/redis; same major, so that is harmless.
+    upgrade_undo() {
+        local r
+        if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+            for r in "${UP_IMAGE_REFS[@]}"; do
+                docker tag "${r%%=*}" "${r#*=}" || true
+            done
+        fi
+        [[ -f "$ENV_FILE" ]] && set_env_var NAUTOBOT_VERSION "$ENV_PIN"
+        if [[ "$UP_APPS_STOPPED" == true ]]; then
+            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" start nautobot celery_worker celery_beat || true
+        fi
+        echo "  Undone: images and .env (NAUTOBOT_VERSION=${ENV_PIN}) are back on ${UP_FROM}," >&2
+        echo "  and the stack runs ${UP_FROM} as before." >&2
+    }
     upgrade_on_exit() {
         local rc=$?
-        if [[ -n "$UP_ENV_REVERT" && -f "$ENV_FILE" ]]; then
-            set_env_var NAUTOBOT_VERSION "$UP_ENV_REVERT"
-            echo "  .env: NAUTOBOT_VERSION put back to ${UP_ENV_REVERT}; the stack still runs ${UP_FROM}." >&2
-        elif [[ "$UP_STARTED" == true && $rc -ne 0 ]]; then
+        trap - ERR
+        set +e
+        if [[ "$UP_PHASE" == undo ]]; then
             echo "" >&2
-            echo "The upgrade did not finish.  Backups: ${UP_DB_BACKUP}" >&2
-            echo "                                  ${UP_MEDIA_BACKUP}" >&2
+            echo "The upgrade stopped before Nautobot ${UP_TO} was started; undoing it..." >&2
+            upgrade_undo
+        elif [[ "$UP_PHASE" == migrating && $rc -ne 0 ]]; then
+            echo "" >&2
+            echo "The upgrade did not finish.  Nautobot ${UP_TO} was started on the database," >&2
+            echo "so the migrations may have run.  Backups: ${UP_DB_BACKUP}" >&2
+            echo "                                         ${UP_MEDIA_BACKUP}" >&2
+            echo "  If Nautobot is still migrating, watch it (docker compose logs -f nautobot);" >&2
+            echo "  once it is healthy, finish with: docker compose up -d" >&2
             print_rollback >&2
         fi
         exit "$rc"
     }
-    UP_ENV_REVERT="$ENV_PIN"
+    UP_PHASE=undo
     trap upgrade_on_exit EXIT
 fi
 
@@ -2316,10 +2347,12 @@ if [[ "$DO_BUILD" == true ]]; then
         echo "Pulling the PostgreSQL and Valkey patch images (docker compose pull db redis)..."
         docker compose -f "${SCRIPT_DIR}/docker-compose.yml" pull db redis
         echo ""
-    elif [[ "$VERSION_EXPLICIT" == true ]]; then
-        # -v picks a train: build on its current release, not a cached one.
+    elif [[ "$VERSION_EXPLICIT" == true && "$NAUTOBOT_IMAGE_TAG" != "$ENV_PIN" ]]; then
+        # -v moves to another train: build on its current release, not a
+        # cached one.  The same train keeps the cached base, so -v alone
+        # never applies a patch upgrade without --upgrade's backup.
         PULL_FLAG="--pull"
-        PULL_WHY="-v given"
+        PULL_WHY="new version"
     elif [[ -n "$SSO_BACKEND" ]]; then
         PULL_FLAG="--pull"
         PULL_WHY="SSO is on"
@@ -2347,20 +2380,40 @@ if [[ "$DO_BUILD" == true ]]; then
         echo "Building the Nautobot image (docker compose build${PULL_FLAG:+ ${PULL_FLAG} — ${PULL_WHY}})..."
         docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${PULL_FLAG}
     fi
-    # Upgrade: the new images exist, so .env keeps the new pin from here on.
-    UP_ENV_REVERT=""
 fi
 
 if [[ "$DO_START" == true ]]; then
     echo ""
     if [[ "$UPGRADE" == true ]]; then
+        # Stop the app containers, then back up the quiet database: the
+        # backup is the exact state the new version migrates from.
+        echo "Stopping Nautobot and the Celery workers (docker compose stop)..."
+        UP_APPS_STOPPED=true
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" stop nautobot celery_worker celery_beat
+        echo ""
+        echo "Backing up before the upgrade (./backup.sh)..."
+        UP_BACKUP_LOG="$(mktemp)"
+        # NAUTOBOT_VER names the files: backup.sh cannot ask the stopped container.
+        if ! NAUTOBOT_VER="$UP_FROM" "${SCRIPT_DIR}/backup.sh" 2>&1 | tee "$UP_BACKUP_LOG"; then
+            rm -f "$UP_BACKUP_LOG"
+            echo "ERROR: the backup failed, so the upgrade stops here." >&2
+            exit 1
+        fi
+        UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+        UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+        rm -f "$UP_BACKUP_LOG"
+        if [[ -z "$UP_DB_BACKUP" || -z "$UP_MEDIA_BACKUP" ]]; then
+            echo "ERROR: backup.sh did not report both a database and a media file, so the" >&2
+            echo "       upgrade stops here." >&2
+            exit 1
+        fi
         # Migrations run in each Nautobot container's entrypoint
         # (post_upgrade).  Start Nautobot alone so they run once, with no
         # old-version worker running against the new schema meanwhile.
-        UP_STARTED=true
-        echo "Stopping the Celery workers, then starting Nautobot alone (it runs the"
-        echo "  database migrations; db and redis are recreated on their new images)..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" stop celery_worker celery_beat
+        echo ""
+        echo "Starting Nautobot ${UP_TO} alone (it runs the database migrations; db and"
+        echo "  redis are recreated on their new images)..."
+        UP_PHASE=migrating
         docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d nautobot
     else
         echo "Starting the stack (docker compose up -d)..."
@@ -2430,12 +2483,20 @@ if [[ "$UPGRADE" == true ]]; then
         docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true || UP_DOWN+=( "$c" )
     done
     echo ""
+    if [[ "$UP_NOW" == "$UP_FROM" && "$UP_NOW" != "$UP_TO" ]]; then
+        # The build got the old release (Docker Hub's floating tag lags the
+        # new patch): nothing was migrated, nothing to roll back.
+        UP_PHASE=done
+        echo "WARNING: Nautobot still reports ${UP_FROM}, not ${UP_TO}: the build received the" >&2
+        echo "         old release.  The stack is running ${UP_FROM}; nothing needs rolling back." >&2
+        if [[ "$PIN_TAG" != *.*.*-py* ]]; then
+            echo "         Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
+            echo "         './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
+        fi
+        exit 1
+    fi
     if [[ "$UP_NOW" != "$UP_TO" ]]; then
         echo "ERROR: Nautobot reports '${UP_NOW:-unknown}', not ${UP_TO}." >&2
-        if [[ "$PIN_TAG" != *.*.*-py* ]]; then
-            echo "       Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
-            echo "       './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
-        fi
         exit 1
     fi
     if [[ ${#UP_DOWN[@]} -gt 0 ]]; then
@@ -2443,7 +2504,7 @@ if [[ "$UPGRADE" == true ]]; then
         echo "       Check: docker compose logs --tail 100 celery_worker celery_beat" >&2
         exit 1
     fi
-    UP_STARTED=false
+    UP_PHASE=done
     echo "Upgrade complete: Nautobot ${UP_FROM} -> ${UP_TO}."
     echo "  Backups: ${UP_DB_BACKUP}"
     echo "           ${UP_MEDIA_BACKUP}"

@@ -367,18 +367,20 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 What it does, in order:
 
-1. Checks that the stack is running, reads the running version, and looks up the target on Docker Hub. It refuses a different minor or major version (use `-v`, see the next section), a downgrade, and an SSO setup the target can't run. Every refusal leaves the stack and `.env` untouched.
-2. Runs `./backup.sh` (database and media). If the backup fails, the upgrade stops there.
-3. Tags the running Nautobot images `pre-upgrade-<old version>`, for rollback.
-4. Pulls the PostgreSQL 17.x and Valkey 8.x patch images, and rebuilds Nautobot and the other locally built images (TACACS+, firmware download) on fresh base images. Apps in `requirements-*.x.txt` move to the newest release their pins allow. If the build fails, `.env` is put back and the old stack keeps running.
-5. Stops the Celery workers and starts Nautobot alone, so the database migrations run once with no old worker running; waits until Nautobot is healthy.
+1. Checks that the whole stack is running, reads the running version, and looks up the target on Docker Hub. It refuses a different minor or major version (use `-v`, see the next section), a downgrade, an SSO setup the target can't run, and a pending PostgreSQL major-version change. Every refusal leaves the stack and `.env` untouched.
+2. Tags the running Nautobot images `pre-upgrade-<old version>`, for rollback.
+3. Pulls the PostgreSQL 17.x and Valkey 8.x patch images and rebuilds Nautobot and the other locally built images (TACACS+, firmware download) on fresh base images. The stack keeps serving meanwhile. Apps in `requirements-*.x.txt` are reinstalled, at the newest release their pins allow, when the Nautobot base image changed.
+4. Stops Nautobot and the Celery workers (a job still running after 10 seconds is stopped), then runs `./backup.sh` (database and media). Backing up the quiet database means nothing written before the cutover is missing from the backup.
+5. Starts Nautobot alone, so the database migrations run once with no old worker running, and waits until it is healthy.
 6. Starts the rest of the stack, checks that the new version is running, and prints the backup files and the rollback commands.
 
-It does not touch GitLab (it has its own required upgrade path and isn't in `backup.sh`), the answer service (pinned by `ANSWER_SERVICE_VERSION`), or the firmware Filebrowser. `.env` keeps its pin style: a train such as `3.3-py3.12` stays a train, an exact tag such as `3.3.0-py3.12` becomes the new exact tag.
+If anything fails before step 5 (a build error, a failed backup, Ctrl-C), the run is undone: the image tags and `.env` go back to the old version and the old containers are started again. The PostgreSQL and Valkey patch images already pulled are used the next time those containers are recreated; that is safe within a major version. If it fails after step 5, it prints how to finish (`docker compose logs -f nautobot`; once healthy, `docker compose up -d`) and how to roll back.
 
-**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh --db-file … --media-file …` with the pre-upgrade backup; `docker compose up -d`. Restore while the new containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
+It does not touch GitLab (it has its own required upgrade path and isn't in `backup.sh`), the answer service (pinned by `ANSWER_SERVICE_VERSION`), or the firmware Filebrowser. The TACACS+ and firmware download images are rebuilt on their pinned base images but get no rollback tag. `.env` keeps its pin style: a train such as `3.3-py3.12` stays a train, an exact tag such as `3.3.0-py3.12` becomes the new exact tag.
 
-Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v`, `--upgrade` or SSO is in play — so a floating train such as `3.3` stays on whatever patch was first pulled until you upgrade.
+**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh --db-file … --media-file …` with the pre-upgrade backup; `docker compose up -d`. Restore while the Nautobot containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
+
+Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v` names a different version, or `--upgrade` or SSO is in play. So a floating train such as `3.3` stays on whatever patch was first pulled until you run `--upgrade`, and `-v` with the train already in `.env` never moves the patch release.
 
 ### Upgrade Nautobot (major version, e.g. 2.x → 3.x)
 

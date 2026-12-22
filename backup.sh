@@ -88,6 +88,8 @@ mkdir -p "$BACKUP_DIR"
 # version` prints several "Label: value" lines (version, Django, config path);
 # only the version number may reach the filename, and it must stay
 # filename-safe — a stray '/' or space here breaks the redirect below.
+# With the container stopped, a NAUTOBOT_VER from the environment names the
+# files instead (setup.sh --upgrade backs up with Nautobot stopped).
 if docker inspect --format '{{.State.Running}}' nautobot 2>/dev/null | grep -q true; then
     VER_OUT="$(docker exec nautobot nautobot-server version 2>/dev/null || true)"
     NAUTOBOT_VER="$(printf '%s\n' "$VER_OUT" | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1)"
@@ -95,8 +97,9 @@ if docker inspect --format '{{.State.Running}}' nautobot 2>/dev/null | grep -q t
         # Bare or reworded output: first version-looking token.
         NAUTOBOT_VER="$(printf '%s\n' "$VER_OUT" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true)"
     fi
-    NAUTOBOT_VER="${NAUTOBOT_VER//[^A-Za-z0-9._-]/}"
 fi
+NAUTOBOT_VER="${NAUTOBOT_VER:-}"
+NAUTOBOT_VER="${NAUTOBOT_VER//[^A-Za-z0-9._-]/}"
 NAUTOBOT_VER="${NAUTOBOT_VER:-unknown}"
 
 echo "Nautobot Backup"
