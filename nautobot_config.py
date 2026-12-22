@@ -131,20 +131,22 @@ INSTALLATION_METRICS_ENABLED = is_truthy(
 # assignments for SSO users are overwritten.
 from django.core.exceptions import ImproperlyConfigured  # noqa: E402
 
-# Built-in group_sync as this config relies on it (an empty claim revokes
-# access; the SSO response, which carries the tokens, is never logged) first
-# shipped in these releases.  3.0.x and 3.1.x never received it.
-SSO_MIN_VERSIONS = {(2, 4): (2, 4, 41), (3, 2): (3, 2, 4)}
-SSO_MIN_VERSION_FROM_3_3 = (3, 3, 0)
+# SSO is supported on the 2.4 LTM train and on 3.3 onwards.  These floors
+# have the built-in group_sync this config relies on (an empty claim revokes
+# access; the SSO response, which carries the tokens, is never logged) and
+# the fix for GHSA-37vj-hj5p-776g (templates could read other users' stored
+# SSO tokens).  3.0-3.2 are refused: none of them received that fix.
+SSO_MIN_VERSIONS = {(2, 4): (2, 4, 49), (3, 3): (3, 3, 1)}
+SSO_MIN_VERSION_FROM_3_4 = (3, 4, 0)
 
 
 def _sso_version_supported(version):
-    """Return True if this Nautobot release ships the group_sync SSO relies on."""
+    """Return True if SSO is supported on this Nautobot release."""
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     if not match:
         return False
     release = tuple(int(part) for part in match.groups())
-    if release >= SSO_MIN_VERSION_FROM_3_3:
+    if release >= SSO_MIN_VERSION_FROM_3_4:
         return True
     floor = SSO_MIN_VERSIONS.get(release[:2])
     return floor is not None and release >= floor
@@ -171,7 +173,7 @@ if SSO_BACKEND:
         raise ImproperlyConfigured("NAUTOBOT_SSO_BACKEND must be empty, 'oidc' or 'saml'")
     if not _sso_version_supported(nautobot.__version__):
         raise ImproperlyConfigured(
-            f"Entra ID SSO needs Nautobot 2.4.41+, 3.2.4+ or 3.3.0+ (running {nautobot.__version__}); "
+            f"Entra ID SSO needs Nautobot 2.4.49+ or 3.3.1+ (running {nautobot.__version__}); "
             "rebuild on a supported train ('./setup.sh -v 3.3' then 'docker compose build --pull'), "
             "or unset NAUTOBOT_SSO_BACKEND"
         )
@@ -240,6 +242,18 @@ if SSO_BACKEND:
     # effect when their session ends.  Sessions last 12 hours with SSO
     # (Nautobot's default is 2 weeks) unless NAUTOBOT_SESSION_COOKIE_AGE is set.
     SESSION_COOKIE_AGE = _env_int("NAUTOBOT_SESSION_COOKIE_AGE", 43200)
+    # SSO-first login page: templates/sso/login.html (bind-mounted by
+    # docker-compose.yml) extends Nautobot's login.html and only moves the
+    # SSO button above the local form.  Used only if this container can read
+    # it: Django looks up every page's template in this directory first, so
+    # an unreadable mount would break every page, not just the login.
+    # Otherwise Nautobot's own login page is used.  A new list, so Nautobot's
+    # TEMPLATES object isn't changed.
+    if os.access("/opt/nautobot/templates/sso/login.html", os.R_OK):
+        TEMPLATES = [  # noqa: F405
+            {**TEMPLATES[0], "DIRS": [*TEMPLATES[0]["DIRS"], "/opt/nautobot/templates/sso"]},  # noqa: F405
+            *TEMPLATES[1:],  # noqa: F405
+        ]
 
 # ---------------------------------------------------------------------------
 # NAPALM (optional) — used by some Apps for device interaction

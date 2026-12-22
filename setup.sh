@@ -335,8 +335,8 @@ Options:
                           app-role group sync (bare --with-sso = oidc).
                           Writes NAUTOBOT_SSO_BACKEND to .env; fill in the
                           AAD_* values there (see README: Entra ID SSO).
-                          Needs Nautobot 2.4.41+, 3.2.4+ or 3.3+ — refused
-                          on the 3.0 and 3.1 trains.  --start refuses while
+                          Needs Nautobot 2.4.49+ or 3.3.1+ — refused on
+                          the 3.0, 3.1 and 3.2 trains.  --start refuses while
                           a required AAD_* value is empty
       --without-sso       Disable SSO (clears NAUTOBOT_SSO_BACKEND; the
                           AAD_* values are kept).  Local logins work either way
@@ -727,25 +727,25 @@ SSO_ENV_KEYS=(
 SSO_ENV_HEADER='# ---------------------------------------------------------------------------
 # Entra ID single sign-on (optional — README: Entra ID SSO; env.example)
 # NAUTOBOT_SSO_BACKEND: empty (off), oidc or saml — set it with
-# ./setup.sh --with-sso[=saml] / --without-sso.  Needs Nautobot 2.4.41+,
-# 3.2.4+ or 3.3+.
+# ./setup.sh --with-sso[=saml] / --without-sso.  Needs Nautobot 2.4.49+
+# or 3.3.1+.
 # ---------------------------------------------------------------------------'
 
-# Image tags that can carry the group_sync Entra SSO relies on.  A floating
-# train (2.4, 3.2, 3.3...) resolves to its latest patch, which is above the
-# floor.  Unparseable tags pass: nautobot_config.py checks the running
-# version at startup either way.
+# Image tags that can carry a release Entra SSO supports (nautobot_config.py:
+# SSO_MIN_VERSIONS).  A floating train (2.4, 3.3...) resolves to its latest
+# patch, which is above the floor.  Unparseable tags pass: nautobot_config.py
+# checks the running version at startup either way.
 sso_version_supported() {
     local ver="${1%%-*}" maj min pat
     IFS=. read -r maj min pat _ <<< "$ver"
     [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 0
     pat="${pat%%[!0-9]*}"
-    if (( maj > 3 || (maj == 3 && min >= 3) )); then
+    if (( maj > 3 || (maj == 3 && min >= 4) )); then
         return 0
-    elif (( maj == 3 && min == 2 )); then
-        [[ -z "$pat" ]] || (( pat >= 4 ))
+    elif (( maj == 3 && min == 3 )); then
+        [[ -z "$pat" ]] || (( pat >= 1 ))
     elif (( maj == 2 && min == 4 )); then
-        [[ -z "$pat" ]] || (( pat >= 41 ))
+        [[ -z "$pat" ]] || (( pat >= 49 ))
     else
         return 1
     fi
@@ -1513,8 +1513,8 @@ if [[ -n "$SSO_BACKEND" ]]; then
             ;;
     esac
     if ! sso_version_supported "$NAUTOBOT_IMAGE_TAG"; then
-        echo "ERROR: Entra ID SSO (NAUTOBOT_SSO_BACKEND=${SSO_BACKEND}) needs Nautobot 2.4.41+, 3.2.4+" >&2
-        echo "       or 3.3+, but this run selects ${NAUTOBOT_IMAGE_TAG} — Nautobot would refuse to start." >&2
+        echo "ERROR: Entra ID SSO (NAUTOBOT_SSO_BACKEND=${SSO_BACKEND}) needs Nautobot 2.4.49+" >&2
+        echo "       or 3.3.1+, but this run selects ${NAUTOBOT_IMAGE_TAG} — Nautobot would refuse to start." >&2
         echo "       Pick a supported train (e.g. -v 3.3) or turn SSO off with --without-sso." >&2
         echo "       Nothing was changed." >&2
         exit 1

@@ -58,6 +58,10 @@ x-nautobot-volumes: &nautobot-volumes
     # if this line is removed (e.g. for shipping a standalone production
     # image).  Read-only: Nautobot never writes to its config file.
     - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
+    # SSO-first login page (templates/sso/login.html).  Used only with SSO on
+    # (nautobot_config.py adds it to the template path); without this mount
+    # Nautobot shows its stock login page.
+    - ./templates:/opt/nautobot/templates:ro
     # Web TLS cert/key served by uWSGI on :8443 (see uwsgi.ini in the image:
     # "https = 0.0.0.0:8443,<crt>,<key>").  These override the image's baked
     # self-signed pair with the files in ./certs — install a CA-issued cert
@@ -127,6 +131,7 @@ services:
       - ./secrets:/opt/nautobot/secrets:ro
       - ./secrets/nodes:/opt/nautobot/secrets/nodes
       - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
+      - ./templates:/opt/nautobot/templates:ro
       - ./certs/nautobot.crt:/opt/nautobot/nautobot.crt:ro
       - ./certs/nautobot.key:/opt/nautobot/nautobot.key:ro
     environment:

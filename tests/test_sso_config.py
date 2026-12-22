@@ -12,6 +12,7 @@ afresh with a controlled environment and Nautobot version.
 
 import datetime
 import importlib.util
+import json
 import os
 import pathlib
 import subprocess
@@ -229,8 +230,10 @@ class SamlTest(unittest.TestCase):
 
 
 class VersionGateTest(unittest.TestCase):
-    SUPPORTED = ("2.4.41", "2.4.49", "3.2.4", "3.2.11", "3.3.0", "3.3.1", "3.3.0b1", "3.4.0", "4.0.0")
-    UNSUPPORTED = ("2.3.9", "2.4.30", "2.4.40", "3.0.11", "3.1.8", "3.2.0", "3.2.3", "garbage")
+    SUPPORTED = ("2.4.49", "2.4.50", "3.3.1", "3.3.2", "3.4.0", "4.0.0")
+    UNSUPPORTED = (
+        "2.3.9", "2.4.41", "2.4.48", "3.0.11", "3.1.8", "3.2.4", "3.2.11", "3.3.0", "3.3.0b1", "garbage",
+    )
 
     def test_helper(self):
         config = load_config()
@@ -242,15 +245,121 @@ class VersionGateTest(unittest.TestCase):
                 self.assertFalse(config._sso_version_supported(version))
 
     def test_startup_refused_below_floor(self):
-        for version in ("3.1.8", "2.4.40", "3.2.3"):
+        for version in ("3.1.8", "2.4.48", "3.2.11", "3.3.0"):
             with self.subTest(version=version):
                 with self.assertRaisesRegex(ImproperlyConfigured, version):
                     load_config(OIDC_ENV, version=version)
 
     def test_startup_allowed_at_floor(self):
-        for version in ("2.4.41", "3.2.4", "3.3.0"):
+        for version in ("2.4.49", "3.3.1"):
             with self.subTest(version=version):
                 load_config(OIDC_ENV, version=version)
+
+
+REPO = CONFIG.parent
+SSO_TEMPLATES = REPO / "templates" / "sso"
+STOCK_LOGIN = pathlib.Path(nautobot.__file__).parent / "core" / "templates" / "login.html"
+
+# Renders login.html and admin/login.html in a clean interpreter, with the
+# override directory on the template path the way nautobot_config.py adds it
+# and an SSO backend set (or none).  Prints one JSON line per template.
+RENDER = r"""
+import json, os, sys, tempfile
+backend, template_dir = sys.argv[1], sys.argv[2]
+config = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+config.write(f'''
+from nautobot.core.settings import *
+SECRET_KEY = "test-not-a-secret"
+CACHES = {{"default": {{"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}}}
+CONSTANCE_BACKEND = "constance.backends.memory.MemoryBackend"
+CONSTANCE_DATABASE_CACHE_BACKEND = None
+TEMPLATES = [{{**TEMPLATES[0], "DIRS": [{template_dir!r}]}}, *TEMPLATES[1:]]
+if {backend!r}:
+    AUTHENTICATION_BACKENDS = [{backend!r}, "nautobot.core.authentication.ObjectPermissionBackend"]
+    SOCIAL_AUTH_SAML_ENABLED_IDPS = {{"entra": {{}}}}
+''')
+config.close()
+import nautobot
+nautobot.setup(config.name)
+from django.contrib.auth.forms import AuthenticationForm
+from django.contrib.auth.models import AnonymousUser
+from django.template.loader import get_template
+from django.test import RequestFactory
+for name in ("login.html", "admin/login.html"):
+    request = RequestFactory().get("/login/?next=/dcim/devices/")
+    request.user, request.session = AnonymousUser(), {}
+    template = get_template(name)
+    html = template.render({"form": AuthenticationForm()}, request)
+    print(json.dumps({"name": name, "html": html}))
+"""
+
+
+def render_login(backend):
+    """{template name: rendered HTML} for the login pages with this SSO backend ("" = off)."""
+    result = subprocess.run(
+        [sys.executable, "-c", RENDER, backend, str(SSO_TEMPLATES)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise AssertionError(f"login page failed to render:\n{result.stderr[-3000:]}")
+    pages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    return {page["name"]: page["html"] for page in pages}
+
+
+class LoginPageTest(unittest.TestCase):
+    """templates/sso/login.html: SSO button first, only with SSO on, never breaking the page."""
+
+    def test_template_dir_added_only_with_sso(self):
+        directory = "/opt/nautobot/templates/sso"
+        with mock.patch("os.access", return_value=True):
+            self.assertIn(directory, load_config(OIDC_ENV).TEMPLATES[0]["DIRS"])
+            self.assertIn(directory, load_config(SAML_ENV).TEMPLATES[0]["DIRS"])
+            self.assertNotIn(directory, load_config().TEMPLATES[0]["DIRS"])
+        # Unreadable or missing mount: not on the search path, so it can't
+        # break other pages (Django would hit PermissionError looking there).
+        with mock.patch("os.access", return_value=False):
+            self.assertNotIn(directory, load_config(OIDC_ENV).TEMPLATES[0]["DIRS"])
+        # Nautobot's own TEMPLATES is left as it was.
+        self.assertNotIn(directory, nautobot.core.settings.TEMPLATES[0]["DIRS"])
+
+    def test_compose_mounts_the_directory(self):
+        # Once in the shared volume anchor, once in the worker's restated list.
+        compose = (REPO / "docker-compose.yml").read_text()
+        self.assertEqual(compose.count("- ./templates:/opt/nautobot/templates:ro"), 2)
+
+    def test_sso_pages_get_sso_first_style(self):
+        backends = ("social_core.backends.azuread_tenant.AzureADTenantOAuth2", "social_core.backends.saml.SAMLAuth")
+        for backend in backends:
+            for name, html in render_login(backend).items():
+                with self.subTest(backend=backend, template=name):
+                    self.assertIn('id="composer-sso-first"', html)
+                    # Nautobot's own login-page styles are kept (2.4 / 3.x).
+                    self.assertTrue(".style-line {" in html or "#header > .container-fluid" in html)
+                    self.assertIn("Continue with SSO", html)
+                    self.assertIn('name="password"', html)
+                    self.assertIn("/dcim/devices/", html)  # the next= target survives
+
+    def test_no_style_with_sso_off(self):
+        for name, html in render_login("").items():
+            with self.subTest(template=name):
+                self.assertNotIn("composer-sso-first", html)
+                self.assertNotIn("Continue with SSO", html)
+                self.assertIn('name="password"', html)
+
+    def test_stock_markup_still_matches_the_css(self):
+        # Upgrade canary: the override hooks into these.  If one goes, the page
+        # still works (stock layout) but the SSO button is no longer moved:
+        # update templates/sso/login.html for the new markup.
+        stock = STOCK_LOGIN.read_text()
+        self.assertIn("{% block extra_styles %}", stock)
+        if nautobot.__version__.startswith("2."):
+            hooks = ('class="col-sm-4 col-sm-offset-4"', '<div class="style-line">', 'class="btn btn-primary btn-block"')
+        else:
+            hooks = ('class="card-body', '<div class="position-relative', 'id="nb-sso-login"')
+        for hook in hooks:
+            with self.subTest(hook=hook):
+                self.assertIn(hook, stock)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,33 @@
+{% extends "login.html" %}
+{% comment %}
+SSO-first login page (nautobot-composer).  Used only with SSO on:
+nautobot_config.py adds this directory to the template search path inside its
+SSO block, and this file extends Nautobot's own login.html.  CSS only: the
+page's markup, forms and URLs stay Nautobot's.  It moves "Continue with SSO"
+above the username/password form, which stays for local (break-glass)
+accounts.  The selectors match Nautobot 3.3 or 2.4 markup; if an upgrade
+changes it they stop matching and the stock layout shows
+(tests/test_sso_config.py checks the markup they rely on).
+{% endcomment %}
+{% block extra_styles %}
+    {{ block.super }}
+    {% if SSO_AUTH_ENABLED %}
+    <style id="composer-sso-first">
+        /* Nautobot 3.3: logo, banner, errors, SSO button, then the local form */
+        .card-body:has(> .position-relative #nb-sso-login) { display: flex; flex-direction: column; }
+        .card-body > .position-relative:has(#nb-sso-login) { order: 1; }
+        .card-body > .position-relative:has(#nb-sso-login) > :is(hr, span) { display: none; }
+        .card-body:has(> .position-relative #nb-sso-login) > form {
+            order: 2; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--bs-border-color);
+        }
+        .card-body:has(> .position-relative #nb-sso-login) > form::before {
+            content: "Or sign in with a local account"; display: block; margin-bottom: 8px; color: var(--bs-secondary-color);
+        }
+        /* Nautobot 2.4: banner, errors, SSO button, "Or", then the local form */
+        .col-sm-offset-4:has(> .style-line) { display: flex; flex-direction: column; }
+        .col-sm-offset-4 > .style-line + a.btn-block { order: 1; }
+        .col-sm-offset-4 > .style-line { order: 2; margin-top: 20px; }
+        .col-sm-offset-4:has(> .style-line) > form { order: 3; }
+    </style>
+    {% endif %}
+{% endblock extra_styles %}

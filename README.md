@@ -109,6 +109,7 @@ nautobot-composer/
 ├── requirements-3.x.txt      # App pins for Nautobot 3.x
 ├── requirements-2.x.txt      # App pins for Nautobot 2.x
 ├── nautobot_config.py        # Nautobot application configuration
+├── templates/sso/login.html  # SSO-first login page (used only with SSO on; bind-mounted)
 ├── setup.sh                  # Initialization (secrets, volumes, version, optional --build/--start/--wait)
 ├── reset.sh                  # Full destructive reset (containers, volumes, .env, images; --keep-* to exclude, --dry-run to preview)
 ├── backup.sh                 # Back up database and/or media files
@@ -956,7 +957,7 @@ Users sign in to Nautobot with Microsoft Entra ID. Their Entra **app roles** bec
 
 This uses Nautobot's built-in group sync (`nautobot.extras.group_sync`) and python-social-auth. Both are already in the image, so no Apps or extra packages are needed. OIDC (`social_core.backends.azuread_tenant.AzureADTenantOAuth2`, single tenant) is the recommended protocol; SAML 2.0 is supported as an alternative.
 
-**Supported versions: Nautobot 2.4.41+, 3.2.4+ and 3.3+.** Group sync on older releases, including every 3.0.x and 3.1.x, never revokes access when the claim is empty and can log the whole SSO response, tokens included; before 2.4.41 / 3.2.2 it also ignores SAML role attributes. With SSO on, `setup.sh` refuses those trains and Nautobot refuses to start on them.
+**Supported versions: Nautobot 2.4.49+ (the 2.4 LTM train) and 3.3.1+.** These releases fix [GHSA-37vj-hj5p-776g](https://github.com/nautobot/nautobot/security/advisories/GHSA-37vj-hj5p-776g), where user-written templates could read other users' stored SSO tokens. The 3.0, 3.1 and 3.2 trains are not supported: none of them received that fix, and group sync on 3.0.x and 3.1.x never revokes access when the claim is empty and can log the whole SSO response, tokens included. With SSO on, `setup.sh` refuses unsupported versions and Nautobot refuses to start on them.
 
 ### Entra setup: OIDC (recommended)
 
@@ -1009,6 +1010,12 @@ To apply a change to an `AAD_*` value on a running stack, run `docker compose up
 A required value that is missing stops Nautobot at startup with an `ImproperlyConfigured` error naming the variable; the error never contains the value. To sync only some roles into Nautobot groups, set Nautobot's own `NAUTOBOT_SSO_SYNC_GROUPS` (superuser/staff still come from the whole claim).
 
 Every role in the claim becomes a Nautobot **group** of the same name, created on first sight with no permissions. Grant permissions to those groups in **Admin → Permissions**. Superusers need none.
+
+### Login page
+
+With SSO on, the login page shows **Continue with SSO** first, and the username/password form below it under "Or sign in with a local account" (on 2.4, below "Or"). Only the visual order changes: pressing Tab still reaches the username field first. The form stays for local accounts, such as the superuser `setup.sh` created, so you can still get in if Entra is unavailable. Turning SSO off restores Nautobot's stock login page.
+
+This is a small CSS-only override, `templates/sso/login.html`, that builds on Nautobot's own login page. If a Nautobot upgrade changes that page, the override stops matching and the stock layout shows (the SSO button below the form); `tests/test_sso_config.py` flags this. The stock page also shows if the containers can't read `templates/sso/login.html` (e.g. a checkout made with a restrictive umask): `chmod -R o+rX templates`, then `docker compose restart nautobot`. To add a note for your users as well, set `NAUTOBOT_BANNER_LOGIN` in `.env` (Markdown, shown above the login form) or use **Admin → Configuration → Banners**.
 
 ### Verify a login
 
@@ -1167,7 +1174,7 @@ docker compose logs tacacs | grep 'AD TLS check'
 `docker compose logs nautobot` ends in `ImproperlyConfigured`:
 
 - **`AAD_… must be set when NAUTOBOT_SSO_BACKEND=…`** — fill in the named value in `.env`, then `docker compose up -d`.
-- **`Entra ID SSO needs Nautobot 2.4.41+, 3.2.4+ or 3.3.0+ (running X)`** — the running image is too old. A floating train such as `-v 2.4` can still be an old locally cached base image: rebuild with `docker compose build --pull`, then `docker compose up -d`. Or switch SSO off with `./setup.sh --without-sso`.
+- **`Entra ID SSO needs Nautobot 2.4.49+ or 3.3.1+ (running X)`** — the running image is too old, or on an unsupported train (3.0–3.2): switch with `./setup.sh -v 3.3`. A floating train such as `-v 2.4` can still be an old locally cached base image: rebuild with `docker compose build --pull`, then `docker compose up -d`. Or switch SSO off with `./setup.sh --without-sso`.
 
 ### SSO: Entra shows an error instead of returning to Nautobot
 
