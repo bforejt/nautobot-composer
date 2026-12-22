@@ -160,9 +160,14 @@ echo "  service:  $NAUTOBOT_SERVICE (running)"
 # Resolve project context for the confirmation prompt
 # ---------------------------------------------------------------------------
 
-# Compose project name — same derivation as setup.sh / reset.sh.
+# Compose project name — same derivation as setup.sh / reset.sh (shell, then
+# .env, then the directory name).
 PROJECT_DIR="$(basename "$SCRIPT_DIR")"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(echo "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+if [[ -z "$PROJECT_NAME" && -r "$ENV_FILE" ]]; then
+    PROJECT_NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$ENV_FILE" | tail -n 1 | tr -d "\"' \r")" || PROJECT_NAME=""
+fi
+PROJECT_NAME="$(echo "${PROJECT_NAME:-$PROJECT_DIR}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
 
 # Database name from .env (NAUTOBOT_DB_NAME), falling back to the documented
 # default if the variable isn't set.

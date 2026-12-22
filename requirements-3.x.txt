@@ -19,7 +19,9 @@
 # =============================================================================
 
 # --- Nornir Plugin for Nautobot (required by Golden Config) ---
-nautobot-plugin-nornir>=2.3.0,<4.0.0
+# 3.2.0 is the first release for Nautobot 3.0+ on every 3.x train (2.x and
+# 3.1.0 are for Nautobot 2.4); golden-config 3.1 needs 3.4+, which pip picks.
+nautobot-plugin-nornir>=3.2.0,<4.0.0
 
 # --- Nornir Nautobot (library, not a Nautobot App — no PLUGINS entry needed) ---
 #nornir-nautobot>=3.0.0,<4.0.0

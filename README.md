@@ -11,11 +11,11 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
-| **GitLab CE** | `gitlab/gitlab-ce:latest` | Git repository server for config backups (opt-in) |
+| **GitLab CE** | `gitlab/gitlab-ce:19.7.0-ce.0` (`GITLAB_VERSION`) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
 | **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
-| **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/MarcJHuber/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
+| **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/tacplus-ng/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
 
 ## Prerequisites
 
@@ -177,11 +177,14 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
 | `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
-| `NAUTOBOT_ALLOWED_HOSTS` | Comma-separated hostnames/IPs allowed to reach Nautobot |
+| `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `NAUTOBOT_SUPERUSER_*` | Initial admin account credentials |
 | `NAPALM_USERNAME` / `NAPALM_PASSWORD` / `NAPALM_TIMEOUT` | Device credentials for Apps that use NAPALM (Golden Config, Device Onboarding, etc.) |
-| `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`) |
+| `NAUTOBOT_REDIS_PASSWORD` | Valkey password, required by the server when set. `setup.sh` generates one (and adds it to an older `.env` on a re-run) |
+| `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`). At the cap only cache entries are evicted, never Celery's job queues |
+| `NAUTOBOT_METRICS_AUTHENTICATED` | `/metrics` needs a login or API token (default `True`); set `False` for an unauthenticated Prometheus scraper |
+| `NAUTOBOT_HSTS_SECONDS` | HTTP Strict Transport Security max-age (default `0` = off). Enable only with a certificate browsers trust |
 
 ### Environment tier guard
 
@@ -192,6 +195,8 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `lab` (default) | Throwaway data — synthetic devices, demo content, exploration. | Scripts run with their normal "type 'reset' / 'load' / y" prompts. `--force` skips the prompt. |
 | `staging` | Pre-production with data you'd be unhappy to lose. | `reset.sh` and `load-test-data.sh` **refuse** without `--allow-production-destroy`. Even with that flag, you must type `staging` to confirm. `restore.sh` requires you to type `staging` (no override flag — you already specified the backup file). |
 | `production` | Real data. Same gating as `staging`, but the env name to type is `production`. | Same as staging. |
+
+If `.env` exists but can't be read, `reset.sh` and `restore.sh` refuse to run rather than assume `lab`.
 
 Set this in `.env` once your deployment moves beyond lab use:
 
@@ -270,14 +275,9 @@ curl -fsS -H "Authorization: Token ${TOKEN}" \
      -d '{"query": "{ devices { id name status { name } } }"}'
 ```
 
-**Cross-origin consumers** (e.g. an O11y dashboard or sister project running on a different host or port) need explicit allowlisting. Uncomment and set in `nautobot_config.py`:
+**Cross-origin consumers** (e.g. an O11y dashboard or sister project running on a different host or port) need explicit allowlisting. Session and CSRF cookies are always marked secure (the stack is HTTPS-only). Trusted CSRF origins go in `.env` as `NAUTOBOT_CSRF_TRUSTED_ORIGINS=https://nautobot.example.com`; CORS goes in `nautobot_config.py`:
 
 ```python
-# CSRF + cookie security when behind a TLS-terminating proxy
-CSRF_TRUSTED_ORIGINS = ["https://nautobot.example.com"]
-SESSION_COOKIE_SECURE = True
-CSRF_COOKIE_SECURE = True
-
 # CORS allowlist for browser-based API consumers on a different origin
 # (requires django-cors-headers, which Nautobot ships).  Production:
 # enumerate origins explicitly rather than using CORS_ORIGIN_ALLOW_ALL.
@@ -312,6 +312,22 @@ Use `backup.sh` and `restore.sh` to manage database and media backups. Files are
 ```
 
 Run `./backup.sh --help` or `./restore.sh --help` for all options.
+
+What the scripts check and guarantee:
+
+- **Backups are private.** Files are mode `600` and the default `./backups/` directory `700` (a directory you name with `-d` keeps its own mode). Each file is written as `<name>.partial` and renamed only when complete, so an interrupted backup never leaves a file that looks good.
+- **A restore checks the backup before it asks you anything.** The database dump must pass `gzip -t` and end with pg_dump's completion line; the media archive must list cleanly. A truncated file is refused with nothing touched.
+- **Versions.** A backup from a *newer* Nautobot than the one running is refused (its migrations don't exist here); override with `--force-version`. A different train, or a newer PostgreSQL major in the dump, warns.
+- **Pairing.** `-t all` restores the media archive with the same timestamp as the database dump; if there is none it warns and uses the newest media archive.
+- **The database is loaded beside the live one, then swapped in.** The dump goes into `<db>_restore` and stops at the first error; a failed load drops that copy and restarts Nautobot on the untouched original. On success the original is renamed `<db>_pre_restore_<timestamp>` and **kept** — the script prints the `DROP DATABASE` command to run once you've checked the restore. So a restore needs free disk for two copies of the database.
+- **Media** is extracted to a temporary folder in the volume and swapped in only after a complete extract.
+
+### Reset
+
+`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another project's data:
+
+- **GitLab volumes** have unprefixed names (`gitlab_data`, ...) that another checkout could share. One is removed only if its label names this project (volumes created by `setup.sh` carry one), or it is unlabelled and `gitlab` is in this project's `COMPOSE_PROFILES`; a volume another project's container uses is skipped with its name shown.
+- **Kept add-ons keep what they mount**: under `--keep-answer-service` the firmware volume stays too, because the answer service mounts it.
 
 ### Load Test Data
 
@@ -355,6 +371,18 @@ docker compose logs -f
 ```
 
 Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-logging` in `docker-compose.yml`).
+
+### Updating this repository on an existing install
+
+After pulling a newer version of this repository, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. `setup.sh` adds new settings to `.env` and prints a line for each. These change behaviour on existing installs:
+
+- **Valkey password.** `NAUTOBOT_REDIS_PASSWORD` is generated if empty (bundled Valkey only). Apply it with a full `docker compose up -d`: `up -d <service>` restarts Valkey with the password while the other containers keep the old, empty one.
+- **GitLab is pinned.** Compose used to run `gitlab/gitlab-ce:latest`; it now runs `GITLAB_VERSION`. `setup.sh` writes the version you run now, so nothing changes until you raise it — one step at a time along GitLab's upgrade path. If it can't read the version it warns: set `GITLAB_VERSION` yourself before `up -d`.
+- **`/metrics` needs authentication.** Give Prometheus an API token (`Authorization: Token <key>`), or set `NAUTOBOT_METRICS_AUTHENTICATED=False`.
+- **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
+- **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
+- **TACACS+** no longer serves the catch-all client unless `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it), and won't start with an empty `TACACS_DEFAULT_KEY`.
+- **Device Lifecycle Management** moves to 3.x on Nautobot 2.4: the rebuild runs its database migrations, so back up first.
 
 ### Upgrade Nautobot (patch release)
 
@@ -651,7 +679,7 @@ The two services join the same Compose network as Nautobot, so the Celery worker
 
 ### Log in and upload
 
-1. Open the management UI: **`http://localhost:8088`** (or `http://<FIRMWARE_BIND_ADDRESS>:<FIRMWARE_FILEBROWSER_PORT>`).
+1. Open the management UI: **`http://localhost:8088`** on the Docker host. It is plain HTTP, so it listens on localhost only by default; from your workstation use an SSH tunnel (`ssh -L 8088:localhost:8088 <host>`, then browse to `http://localhost:8088`). To reach it directly, set `FIRMWARE_ADMIN_BIND_ADDRESS` to a management-interface IP (the admin password then crosses that network unencrypted).
 2. Log in with the admin credentials. `setup.sh` generates the password and prints it (look for *"Firmware server UI admin"*); it is stored in `.env` as `FIRMWARE_ADMIN_PASSWORD`. Retrieve it any time with:
    ```bash
    grep -E '^FIRMWARE_ADMIN_(USER|PASSWORD)=' .env
@@ -687,7 +715,8 @@ All tunables live in `.env` (documented in `env.example`). Defaults are chosen t
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `FIRMWARE_BIND_ADDRESS` | `0.0.0.0` | Host interface all firmware ports bind to. Set to a management-interface IP to expose only there. |
+| `FIRMWARE_BIND_ADDRESS` | `0.0.0.0` | Host interface the device download ports bind to. Set to a management-interface IP to expose only there. |
+| `FIRMWARE_ADMIN_BIND_ADDRESS` | `127.0.0.1` | Host interface for the Filebrowser management UI (plain HTTP). Localhost by default; use an SSH tunnel, or set an interface IP. |
 | `FIRMWARE_FILEBROWSER_PORT` | `8088` | Host port for the authenticated management UI. |
 | `FIRMWARE_HTTPS_PORT` | `9443` | Host port for the device HTTPS download endpoint (opt-in — needs a device-trusted cert). |
 | `FIRMWARE_HTTP_PORT` | `80` | Host port for the device HTTP download endpoint (the default transfer path). Protocol-default 80 because some URL consumers cannot specify a port; freed by making the Nautobot UI HTTPS-only. Conflicts with the prod Caddy overlay — move it or pin `FIRMWARE_BIND_ADDRESS` when combining the two. |
@@ -723,7 +752,7 @@ The device endpoint is unauthenticated, so **network restriction is the access c
 
 2. **Bind address / host firewall** — because Docker's published-port NAT can rewrite the client source IP (notably with `userland-proxy` enabled, and **always** on Docker Desktop), nginx may see every external client as the Docker gateway, which defeats `allow`/`deny`. The authoritative controls are therefore:
    - Set `FIRMWARE_BIND_ADDRESS` to a specific management-interface IP so the host only accepts the connection on that interface, and/or
-   - Restrict the ports at your host firewall / VLAN ACL / security group, and/or
+   - Restrict the ports at your host firewall / VLAN ACL / security group (note: on Linux, ports Docker publishes bypass ufw and firewalld's normal input rules — filter them in the `DOCKER-USER` iptables chain, or use the `*_BIND_ADDRESS` settings), and/or
    - On Linux, set `"userland-proxy": false` in `/etc/docker/daemon.json` so nginx sees real client IPs and `allow`/`deny` works as written.
 
 > Don't make the management UI unauthenticated to simplify things — keep `firmware-download` for devices and `firmware-filebrowser` (behind a login) for humans.
@@ -770,9 +799,9 @@ service default. Beyond the required three and `ANSWER_DOMAIN` /
 `ANSWER_TIMEZONE`, `env.example` documents `ANSWER_COUNTRY`,
 `ANSWER_KEYBOARD`, `ANSWER_MAILTO`, `ANSWER_DNS_SERVER`, `ANSWER_AUTH_TOKEN`
 (optional bearer on `/answer` — prepare media with the same value),
-`ANSWER_NFV_ROLE` (→ `NFV_ROLE`), `ANSWER_ROOT_SSH_KEYS_FILE` (a container
-path under `/secrets`, e.g. `/secrets/root_ssh_keys` for
-`./secrets/root_ssh_keys`), `ANSWER_VERIFY_PHONE_HOME_SOURCE`,
+`ANSWER_NFV_ROLE` (→ `NFV_ROLE`), `ANSWER_ROOT_SSH_KEYS_FILE` (empty, or
+`/secrets/root_ssh_keys` for `./secrets/root_ssh_keys` — the container sees
+only that file, `root_password_hash` and `nodes/` of `./secrets`; after changing either file, run `docker compose restart answer-service`), `ANSWER_VERIFY_PHONE_HOME_SOURCE`,
 `ANSWER_KEY_TTL_SECONDS`, `ANSWER_CREDENTIALS_KEY_TTL_SECONDS`,
 `ANSWER_MAX_WEBHOOK_BYTES` and `ANSWER_PVE_ISO_BASE_URL`. **On Docker
 Desktop** published-port NAT always rewrites the node's source IP, so
@@ -808,7 +837,7 @@ workflow: its `docs/baremetal-install.md` "media forge" section.
 
 ## TACACS+ Server (Optional)
 
-Device AAA (authentication, authorization, accounting) for Cisco and other network gear, gated behind the `tacacs` Compose profile (off by default, like the other add-ons). It runs [Marc Huber's **tac_plus-ng**](https://github.com/MarcJHuber/event-driven-servers) (RFC 8907, TCP/49) with two data sources wired to systems you already run:
+Device AAA (authentication, authorization, accounting) for Cisco and other network gear, gated behind the `tacacs` Compose profile (off by default, like the other add-ons). It runs [**tac_plus-ng**](https://github.com/tacplus-ng/event-driven-servers) (RFC 8907, TCP/49) with two data sources wired to systems you already run:
 
 - **Users → Active Directory.** The daemon uses tac_plus-ng's own Python MAVIS/LDAP backend, which **binds to your DC as the logging-in user** — so AD password policy, lockout, and expiry are enforced by AD, not copied anywhere — and maps the user's (nested) `memberOf` groups to privilege profiles.
 - **Devices → Nautobot.** Devices carrying a Nautobot tag become TACACS+ clients, keyed by their primary IPv4. An in-container **render loop** turns Nautobot's device inventory (plus per-device keys from the Secrets framework) into the daemon's config, validates it with `tac_plus-ng -P`, and reloads on change via `SIGHUP`.
@@ -856,7 +885,7 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_NAUTOBOT_TOKEN` | Nautobot API token that activates the render loop (read-only access is enough). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ loop idle, static seed served. |
 | `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve. Tag a device, and it's rendered as a client on the next reconcile. |
 | `TACACS_DEFAULT_KEY` | Fallback shared key (32 chars, generated by setup.sh). Per-device keys override it — drop `./secrets/tacacs/<device-name>.key` (the file a Nautobot **Secret** of provider *text file* points at). |
-| `TACACS_OPEN_DEFAULT` | `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only Nautobot-tagged devices (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
+| `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only Nautobot-tagged devices (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
 
 Force an immediate reconcile instead of waiting for `TACACS_RENDER_INTERVAL`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot` (preview with `--dry-run`).
 
@@ -1102,19 +1131,19 @@ docker compose logs tacacs | grep 'AD TLS check'
 | `TACACS_AD_CA_FILE=… does not exist` | Fix the path; it's the path *inside* the container (`/secrets/tacacs/...`). |
 | `certificate has expired` | Renew the DC certificate, then re-export its CA if the CA changed. |
 
-`TACACS_AD_TLS_VERIFY=false` is the (lab-only) escape hatch; the entrypoint logs a WARNING while it's set.
+`TACACS_AD_TLS_VERIFY=false` is the (lab-only) escape hatch; the entrypoint logs a WARNING while it's set. It turns off the certificate check, not encryption: an `ldap://` URL then uses StartTLS, so a DC without TLS refuses every login (there is no cleartext LDAP).
 
 ### TACACS+: AD login behavior from the MAVIS hardening
 
-`tacacs/patch_mavis.py` patches upstream's LDAP module at build time (each patch must match exactly once, or the build fails). It produces these visible effects:
+`tacacs/patch_mavis.py` adjusts upstream's LDAP module at build time: it applies one patch (skip disabled accounts) and checks that upstream's own fixes for the rest are still there. Each patch anchor and each check must match exactly once, or the build fails, so a version bump that drops a fix can't slip through. The visible effects:
 
 | You see | Why | What to do |
 |---|---|---|
 | A **disabled** AD account is refused even for authorization-only lookups | The AD user filter excludes `userAccountControl` bit 2. Upstream returned group membership (e.g. priv 15) for disabled users on INFO lookups. | Expected. |
 | A user who is in a group called `NetAdmins` gets no privilege | With `TACACS_AD_GROUP_BASE_DN` set, only `CN=<group>,<that DN>` counts. | Put the user in the real group, or fix `TACACS_AD_GROUP_BASE_DN`. |
-| `ERROR: TACACS_AD_URLS entry 'ldap://…' is not ldaps:// and is IGNORED` | With validation on, plain `ldap://` would send passwords in cleartext (the module's STARTTLS branch is unreachable). | Use `ldaps://`. |
+| `ERROR: TACACS_AD_URLS entry 'ldap://…' is not ldaps:// and is IGNORED` | Only `ldaps://` is supported here (upstream now forces StartTLS on `ldap://`, which this stack doesn't configure or test). | Use `ldaps://`. |
 | `ERROR: TACACS_AD_TLS_NAME entry '…' contains '*', ignored` | ldap3 treats `*` as "accept any certificate name". | List the real name(s). |
-| Each failed login counts **once** toward AD lockout | Upstream re-bound as the *previous* user on the next request, so failures counted twice and stale passwords locked users out after a password change. The module now re-binds as the service account on every request. | Expected. |
+| Each failed login counts **once** toward AD lockout | Older upstream re-bound as the *previous* user on the next request, so failures counted twice. Upstream now binds users on a separate connection; the build checks that this is still so. | Expected. |
 
 ### SSO: Nautobot won't start after enabling SSO
 
@@ -1208,8 +1237,9 @@ cp docker-compose.override.prod.yml.example docker-compose.override.yml
 Other items the override doesn't (and shouldn't) handle for you:
 
 - **Set `NAUTOBOT_ENV=production`** in `.env` once you've pivoted beyond lab use. This locks `reset.sh` and `load-test-data.sh` behind the deliberately-verbose `--allow-production-destroy` flag and forces typed env-name confirmation for `restore.sh`. See [Environment tier guard](#environment-tier-guard).
-- **Set `NAUTOBOT_ALLOWED_HOSTS`** to your actual FQDN(s). `*` is fine for lab; not for production.
-- **Set `CSRF_TRUSTED_ORIGINS` and cookie secure flags** in `nautobot_config.py` — see [Integrating with the API](#integrating-with-the-api) for the snippet.
+- **Set `NAUTOBOT_ALLOWED_HOSTS`** to your actual FQDN(s). `*` is fine for lab; not for production. The stack's internal names are added for you.
+- **Set `NAUTOBOT_CSRF_TRUSTED_ORIGINS`** in `.env` to the proxy's origin (e.g. `https://nautobot.example.com`). Secure cookies are already on.
+- **Firewall the published ports.** On Linux, ports Docker publishes (443, and the add-ons' 49, 80, 8800, 9443) bypass ufw and firewalld's normal input rules: filter them in the `DOCKER-USER` iptables chain, or bind add-ons to a management IP with their `*_BIND_ADDRESS` settings.
 - **Use strong, unique passwords** for Postgres and the superuser account. `setup.sh` generates 24-char random ones, but if you've reused or weakened them, regenerate.
 - **Back up Postgres and media regularly** — `./backup.sh` writes to `./backups/` by default; point `--dir` at a path your existing backup tooling replicates/snapshots/uploads.
 - **Consider managed Postgres and Valkey** (RDS/Cloud SQL, ElastiCache/Memorystore) for HA deployments — drop the matching service from compose and point `NAUTOBOT_DB_HOST` / `NAUTOBOT_REDIS_HOST` externally.

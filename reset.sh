@@ -34,14 +34,53 @@ trap 'echo "ERROR: Script failed at line $LINENO.  Exit code: $?" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
 
+# Read a variable out of .env the way Compose's dotenv parser resolves it
+# (same parser as setup.sh).  Empty when .env or the variable is missing.
+env_value() {
+    local v
+    v="$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+    v="${v%$'\r'}"                                  # CRLF-saved .env
+    v="${v#"${v%%[![:space:]]*}"}"                  # trim leading blanks
+    case "$v" in
+        \"*\"*|\'*\'*)
+            local q="${v:0:1}" rest
+            rest="${v:1}"
+            v="${rest%%${q}*}"
+            ;;
+        *)
+            v="${v%%[[:space:]]#*}"                 # inline comment
+            v="${v%"${v##*[![:space:]]}"}"          # trim trailing blanks
+            ;;
+    esac
+    printf '%s' "$v"
+}
+
 # Compose project name — used to name Compose-managed volumes/images and to
-# scope the image cleanup below.  Mirrors setup.sh: honor COMPOSE_PROJECT_NAME
-# if set, otherwise derive it from the directory name the same way Compose does.
-# IMPORTANT: if you ran the stack with a custom COMPOSE_PROJECT_NAME, set the
-# same value when running reset.sh, or the project-prefixed (firmware,
-# answer-service) volumes below won't match and will be skipped.
+# scope the image cleanup below.  Resolved the way Compose resolves it:
+# COMPOSE_PROJECT_NAME from the shell, else from .env, else the directory
+# name (lower-cased, invalid characters dropped).  Read here, before phase 3
+# deletes .env.
 PROJECT_DIR="$(basename "$SCRIPT_DIR")"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(echo "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
+PROJECT_NAME="$(echo "${PROJECT_NAME:-$PROJECT_DIR}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
+
+# Also from the old .env, before it is deleted: the profile selection (which
+# --rebuild re-enables, and which vouches for unlabelled GitLab volumes) and
+# the Nautobot image pin (which --rebuild keeps unless -v is given).
+PREV_PROFILES="$(env_value COMPOSE_PROFILES | tr -d ' ')"
+PREV_PIN="$(env_value NAUTOBOT_VERSION)"
+
+# The same files a plain `docker compose` in this directory uses (as in
+# setup.sh): docker-compose.yml plus docker-compose.override.yml when present.
+COMPOSE_FILES=( -f "${SCRIPT_DIR}/docker-compose.yml" )
+OVERRIDE_FILE=""
+for f in docker-compose.override.yml docker-compose.override.yaml; do
+    if [[ -f "${SCRIPT_DIR}/${f}" ]]; then
+        COMPOSE_FILES+=( -f "${SCRIPT_DIR}/${f}" )
+        OVERRIDE_FILE="$f"
+        break
+    fi
+done
 
 # Every volume the project can create, grouped by what owns it, so a reset
 # wipes the ENTIRE project by default and the --keep-* switches can exclude
@@ -58,8 +97,18 @@ CORE_VOLUMES=(
     "nautobot_postgres_data"
     "nautobot_redis_data"
 )
+if [[ -n "$OVERRIDE_FILE" ]]; then
+    # The production Caddy overlay (docker-compose.override.prod.yml.example):
+    # Compose-managed, project-prefixed.  Holds Caddy's ACME account and
+    # certificates — a rebuild requests new ones.
+    CORE_VOLUMES+=( "${PROJECT_NAME}_caddy_data" "${PROJECT_NAME}_caddy_config" )
+fi
 GITLAB_VOLUMES=(
-    # GitLab — opt-in profile (external)
+    # GitLab — opt-in profile (external).  The names are generic, so they are
+    # only removed when they are provably this project's: labelled
+    # com.nautobot-composer.project=<project> (setup.sh labels the volumes it
+    # creates), or — for older unlabelled volumes — gitlab is in this
+    # project's COMPOSE_PROFILES.  See "GitLab volume ownership" below.
     "gitlab_config"
     "gitlab_logs"
     "gitlab_data"
@@ -126,7 +175,8 @@ Usage: $0 [--force] [--keep-gitlab] [--keep-firmware] [--keep-answer-service]
                                 nautobot_answer_data volume (one-time install
                                 keys, install reports) and a pre-pin local
                                 build survive (the pulled ghcr.io image is
-                                never swept).  Host bind mounts (./secrets,
+                                never swept).  The firmware volume it mounts
+                                is kept too, even without --keep-firmware.  Host bind mounts (./secrets,
                                 ./answer-service/certs) are never touched by
                                 reset either way.
                                 NOTE: the core reset wipes Nautobot's DB, so
@@ -159,7 +209,9 @@ Usage: $0 [--force] [--keep-gitlab] [--keep-firmware] [--keep-answer-service]
   --rebuild                     After reset, run 'setup.sh --build --start --wait'
                                 to bring the stack back up automatically.
                                 Profiles enabled in the old .env are re-enabled
-                                (forwarded to setup.sh as --with-* flags).
+                                (forwarded to setup.sh as --with-* flags), and
+                                its NAUTOBOT_VERSION is kept (forwarded as
+                                -v/-p) unless -v is given.
   -v, --version VERSION         Nautobot version to rebuild against (passed to
                                 setup.sh).  Only valid with --rebuild.
   -p, --python  PYTHON          Python version suffix (passed to setup.sh).
@@ -253,6 +305,15 @@ if [[ "$REBUILD" != true ]]; then
     fi
 fi
 
+# The tier guard reads NAUTOBOT_ENV from .env.  A .env that exists but cannot
+# be read must not pass as "not set" (= lab): refuse instead.
+if [[ -e "$ENV_FILE" && ( ! -f "$ENV_FILE" || ! -r "$ENV_FILE" ) ]]; then
+    echo "ERROR: ${ENV_FILE} exists but cannot be read, so the environment tier" >&2
+    echo "  (NAUTOBOT_ENV) cannot be checked.  Refusing to reset.  Fix its" >&2
+    echo "  permissions, or run as the user that owns it." >&2
+    exit 1
+fi
+
 # ---------------------------------------------------------------------------
 # Assemble the deletion scope from the --keep-* switches
 # ---------------------------------------------------------------------------
@@ -263,26 +324,33 @@ fi
 ALL_VOLUMES=( "${CORE_VOLUMES[@]}" )
 KEPT_SUMMARY=()
 
+# Compose services of the kept add-ons: their containers are left out of the
+# phantom-container sweep in phase 1, and a volume one of them mounts is kept.
+KEPT_SERVICES=" "
 if [[ "$KEEP_GITLAB" == true ]]; then
     KEPT_SUMMARY+=( "GitLab add-on (container + volumes: ${GITLAB_VOLUMES[*]})" )
-else
-    ALL_VOLUMES+=( "${GITLAB_VOLUMES[@]}" )
+    KEPT_SERVICES+="gitlab "
 fi
+# (Non-kept GitLab volumes are added after the preflight — see "GitLab
+# volume ownership" below.)
 
 if [[ "$KEEP_FIRMWARE" == true ]]; then
     KEPT_SUMMARY+=( "Firmware add-on (containers, volumes: ${FIRMWARE_VOLUMES[*]}, built image)" )
+    KEPT_SERVICES+="firmware-filebrowser firmware-download "
 else
     ALL_VOLUMES+=( "${FIRMWARE_VOLUMES[@]}" )
 fi
 
 if [[ "$KEEP_ANSWER_SERVICE" == true ]]; then
     KEPT_SUMMARY+=( "Answer-service add-on (container, volume: ${ANSWER_VOLUMES[*]}, any pre-pin local build)" )
+    KEPT_SERVICES+="answer-service answer-service-preflight "
 else
     ALL_VOLUMES+=( "${ANSWER_VOLUMES[@]}" )
 fi
 
 if [[ "$KEEP_TACACS" == true ]]; then
     KEPT_SUMMARY+=( "TACACS+ add-on (container, volume: ${TACACS_VOLUMES[*]}, built image)" )
+    KEPT_SERVICES+="tacacs "
 else
     ALL_VOLUMES+=( "${TACACS_VOLUMES[@]}" )
 fi
@@ -388,6 +456,37 @@ if [[ "$ALLOW_PROD_DESTROY" == true && "$NAUTOBOT_ENV_VALUE" != "staging" && "$N
 fi
 
 # ---------------------------------------------------------------------------
+# GitLab volume ownership
+# ---------------------------------------------------------------------------
+# gitlab_config/logs/data are external volumes with generic names that
+# another project on this host may own.  Remove one only when it carries this
+# project's label, or — unlabelled, i.e. created before setup.sh labelled its
+# volumes — when gitlab is in this project's COMPOSE_PROFILES.  A volume that
+# does not exist is listed anyway (phase 2 reports it as not found).
+GITLAB_SKIP_NOTES=()
+if [[ "$KEEP_GITLAB" != true ]]; then
+    for vol in "${GITLAB_VOLUMES[@]}"; do
+        if ! docker volume inspect "$vol" &>/dev/null; then
+            ALL_VOLUMES+=( "$vol" )
+            continue
+        fi
+        owner="$(docker volume inspect -f '{{index .Labels "com.nautobot-composer.project"}}' "$vol" 2>/dev/null || true)"
+        [[ "$owner" == "<no value>" ]] && owner=""
+        if [[ -n "$owner" ]]; then
+            if [[ "$owner" == "$PROJECT_NAME" ]]; then
+                ALL_VOLUMES+=( "$vol" )
+            else
+                GITLAB_SKIP_NOTES+=( "$vol — skipped (belongs to project '${owner}')" )
+            fi
+        elif [[ ",${PREV_PROFILES}," == *,gitlab,* ]]; then
+            ALL_VOLUMES+=( "$vol" )
+        else
+            GITLAB_SKIP_NOTES+=( "$vol — skipped (unlabelled, and gitlab is not in this project's COMPOSE_PROFILES; if it is this project's: docker volume rm $vol)" )
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
 # Confirmation (lab tier only — non-lab uses the env-name prompt above)
 # ---------------------------------------------------------------------------
 
@@ -399,11 +498,18 @@ if [[ "$FORCE" != true && "$DRY_RUN" != true ]]; then
     echo "This will permanently destroy:"
     echo "  - All running Nautobot containers"
     echo "  - Any container still attached to this project's volumes —"
-    echo "    even from a different Compose project (force-removed)"
+    echo "    even from a different Compose project (force-removed; except"
+    echo "    kept add-ons, and other projects' containers on GitLab volumes)"
     echo "  - These Docker volumes:"
     for vol in "${ALL_VOLUMES[@]}"; do
         echo "      $vol"
     done
+    if [[ ${#GITLAB_SKIP_NOTES[@]} -gt 0 ]]; then
+        echo "  NOT these GitLab volumes:"
+        for note in "${GITLAB_SKIP_NOTES[@]}"; do
+            echo "      $note"
+        done
+    fi
     if [[ "$KEEP_ENV" != true ]]; then
         echo "  - The .env file (secrets, passwords, API tokens)"
     fi
@@ -434,7 +540,7 @@ echo "[1/4] Stopping containers..."
 
 # Try the standard Compose-managed cleanup first.  Note: we deliberately do
 # NOT silence stderr — if `down` hits a real error (daemon issues, etc.),
-# the user should see it.  We do tolerate non-zero exit so the orphan-cleanup
+# the user should see it.  A failure is reported, but the orphan-cleanup
 # below still runs.
 #
 # COMPOSE_PROFILES is passed explicitly (overriding any value in .env) so
@@ -442,7 +548,7 @@ echo "[1/4] Stopping containers..."
 # invisible to `down` even when .env enables them.  --remove-orphans (which
 # would also remove kept-profile containers as strays) is only safe when
 # nothing is being kept.
-DOWN_ARGS=( -f "${SCRIPT_DIR}/docker-compose.yml" down )
+DOWN_ARGS=( -p "$PROJECT_NAME" "${COMPOSE_FILES[@]}" down )
 if [[ "$KEEP_GITLAB" != true && "$KEEP_FIRMWARE" != true \
     && "$KEEP_ANSWER_SERVICE" != true && "$KEEP_TACACS" != true ]]; then
     DOWN_ARGS+=( --remove-orphans )
@@ -450,8 +556,16 @@ fi
 if [[ "$DRY_RUN" == true ]]; then
     echo "  (dry-run) would run: COMPOSE_PROFILES='${DOWN_PROFILES_CSV}' docker compose ${DOWN_ARGS[*]}"
 else
-    COMPOSE_PROFILES="$DOWN_PROFILES_CSV" docker compose "${DOWN_ARGS[@]}" || true
-    echo "  docker compose down complete."
+    if COMPOSE_PROFILES="$DOWN_PROFILES_CSV" docker compose "${DOWN_ARGS[@]}"; then
+        echo "  docker compose down complete."
+    else
+        down_rc=$?
+        echo "  WARNING: docker compose down failed (exit ${down_rc}) — continuing; the" >&2
+        echo "  sweep below force-removes containers still holding project volumes." >&2
+        if [[ ${#KEPT_SUMMARY[@]} -gt 0 ]]; then
+            echo "  (Expected if a kept add-on still uses the project network.)" >&2
+        fi
+    fi
 fi
 
 # `compose down` only stops containers Docker considers part of the current
@@ -464,12 +578,38 @@ fi
 # Detect those phantoms before phase 2 tries to delete the volumes — that's
 # what produces the otherwise-mysterious "volume is in use" error.
 
+#
+# Two kinds of container are never swept: a kept add-on's container of this
+# project (e.g. answer-service under --keep-answer-service mounts the firmware
+# volume), and another project's container on a GitLab volume.  The volume
+# such a container mounts is left in place instead (SKIP_VOLS).
 ORPHAN_CONTAINERS=()
+SKIP_VOLS=" "
 for vol in "${ALL_VOLUMES[@]}"; do
+    vol_cids=()
+    vol_blocked=false
     while IFS= read -r cid; do
         [[ -z "$cid" ]] && continue
-        ORPHAN_CONTAINERS+=( "$cid" )
+        cinfo="$(docker inspect "$cid" --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null || echo "${cid}||")"
+        IFS='|' read -r cname cproj csvc <<< "$cinfo"
+        cname="${cname#/}"
+        [[ "$cproj" == "<no value>" ]] && cproj=""
+        [[ "$csvc" == "<no value>" ]] && csvc=""
+        if [[ "$cproj" == "$PROJECT_NAME" && -n "$csvc" && "$KEPT_SERVICES" == *" $csvc "* ]]; then
+            echo "  $vol — mounted by kept container $cname (service $csvc): volume kept."
+            vol_blocked=true
+        elif [[ " ${GITLAB_VOLUMES[*]} " == *" $vol "* && "$cproj" != "$PROJECT_NAME" ]]; then
+            echo "  $vol — mounted by $cname (project=${cproj:-none}), not this project's: volume skipped."
+            vol_blocked=true
+        else
+            vol_cids+=( "$cid" )
+        fi
     done < <(docker ps -aq --filter "volume=$vol" 2>/dev/null || true)
+    if [[ "$vol_blocked" == true ]]; then
+        SKIP_VOLS+="$vol "
+    elif [[ ${#vol_cids[@]} -gt 0 ]]; then
+        ORPHAN_CONTAINERS+=( "${vol_cids[@]}" )
+    fi
 done
 
 if [[ ${#ORPHAN_CONTAINERS[@]} -gt 0 ]]; then
@@ -535,7 +675,9 @@ echo ""
 echo "[2/4] Removing Docker volumes..."
 
 for vol in "${ALL_VOLUMES[@]}"; do
-    if docker volume inspect "$vol" &>/dev/null; then
+    if [[ "$SKIP_VOLS" == *" $vol "* ]]; then
+        echo "  $vol — kept (in use by a container that is not removed, see [1/4])"
+    elif docker volume inspect "$vol" &>/dev/null; then
         if [[ "$DRY_RUN" == true ]]; then
             echo "  $vol — would be removed"
         else
@@ -549,6 +691,10 @@ done
 if [[ "$KEEP_GITLAB" == true ]]; then
     for vol in "${GITLAB_VOLUMES[@]}"; do
         echo "  $vol — kept (--keep-gitlab)"
+    done
+elif [[ ${#GITLAB_SKIP_NOTES[@]} -gt 0 ]]; then
+    for note in "${GITLAB_SKIP_NOTES[@]}"; do
+        echo "  $note"
     done
 fi
 if [[ "$KEEP_FIRMWARE" == true ]]; then
@@ -574,9 +720,8 @@ fi
 echo ""
 echo "[3/4] Removing .env file..."
 
-# Capture the profile selection BEFORE .env is deleted so --rebuild can
-# re-enable the same add-ons via setup.sh --with-* flags.
-PREV_PROFILES="$(grep -E '^COMPOSE_PROFILES=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '" ' || true)"
+# PREV_PROFILES was read from .env at the top, before it is deleted, so
+# --rebuild can re-enable the same add-ons via setup.sh --with-* flags.
 SETUP_PROFILE_ARGS=()
 [[ ",${PREV_PROFILES}," == *,gitlab,*         ]] && SETUP_PROFILE_ARGS+=( --with-gitlab )
 [[ ",${PREV_PROFILES}," == *,firmware,*       ]] && SETUP_PROFILE_ARGS+=( --with-firmware )
@@ -609,18 +754,19 @@ fi
 echo ""
 echo "[4/4] Removing built images..."
 
-# Compose-built images follow the pattern: <project>-<service>.  This includes
-# the firmware-download image (built from its in-repo Dockerfile, no explicit
-# image: name, so tagged <project>-firmware-download) — kept back from the
-# sweep under --keep-firmware, since a kept-but-imageless add-on couldn't
+# Compose labels the images it builds com.docker.compose.project=<project>,
+# so the sweep selects on that label (a name glob such as <project>-* would
+# also catch another project whose name merely starts the same way).  Built
+# images are tagged <project>-<service>.  This includes the firmware-download
+# image (built from its in-repo Dockerfile, no explicit image: name) — kept
+# back under --keep-firmware, since a kept-but-imageless add-on couldn't
 # restart after an image prune.  The answer service now runs the PULLED
 # ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin> image (decision #56),
-# which this <project>-* sweep never touches; a <project>-answer-service image
-# is a build from before the pin (or a dev build before image: existed) and is
-# swept unless --keep-answer-service.  PROJECT_NAME is computed once at the top
-# of this script.
-IMAGE_IDS=()
-while IFS=' ' read -r repo id; do
+# which carries no such label and is never swept; a <project>-answer-service
+# image is a build from before the pin (or a dev build before image: existed)
+# and is swept unless --keep-answer-service.
+IMAGE_REFS=()
+while IFS=' ' read -r repo tag id; do
     [[ -z "$id" ]] && continue
     if [[ "$KEEP_FIRMWARE" == true && "$repo" == "${PROJECT_NAME}-firmware-download" ]]; then
         echo "  $repo — kept (--keep-firmware)"
@@ -634,15 +780,33 @@ while IFS=' ' read -r repo id; do
         echo "  $repo — kept (--keep-tacacs)"
         continue
     fi
-    IMAGE_IDS+=( "$id" )
-done < <(docker images --filter "reference=${PROJECT_NAME}-*" --format '{{.Repository}} {{.ID}}' 2>/dev/null || true)
-
-if [[ ${#IMAGE_IDS[@]} -gt 0 ]]; then
-    if [[ "$DRY_RUN" == true ]]; then
-        echo "  (dry-run) would remove ${#IMAGE_IDS[@]} image(s) for project: $PROJECT_NAME"
+    # By tag, so an image with several tags is untagged one tag at a time
+    # (`docker rmi <id>` refuses those); untagged images by id.
+    if [[ "$repo" == "<none>" || "$tag" == "<none>" ]]; then
+        IMAGE_REFS+=( "$id" )
     else
-        docker rmi "${IMAGE_IDS[@]}" 2>/dev/null || true
-        echo "  Removed images for project: $PROJECT_NAME"
+        IMAGE_REFS+=( "${repo}:${tag}" )
+    fi
+done < <(docker images --filter "label=com.docker.compose.project=${PROJECT_NAME}" \
+    --format '{{.Repository}} {{.Tag}} {{.ID}}' 2>/dev/null || true)
+
+if [[ ${#IMAGE_REFS[@]} -gt 0 ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "  (dry-run) would remove ${#IMAGE_REFS[@]} image(s) for project ${PROJECT_NAME}: ${IMAGE_REFS[*]}"
+    else
+        removed=0
+        for ref in "${IMAGE_REFS[@]}"; do
+            if docker rmi "$ref" >/dev/null 2>&1; then
+                removed=$((removed + 1))
+            else
+                echo "  $ref — could not be removed (in use?)"
+            fi
+        done
+        if [[ $removed -gt 0 ]]; then
+            echo "  Removed ${removed} image(s) for project: $PROJECT_NAME"
+        else
+            echo "  No images removed."
+        fi
     fi
 else
     echo "  No project images found (skipped)"
@@ -663,6 +827,21 @@ fi
 echo "Reset complete."
 
 if [[ "$REBUILD" == true ]]; then
+    # Rebuild on the version the old .env pinned (e.g. 2.4-py3.11), not
+    # setup.sh's default train, unless -v was given.  With --keep-env,
+    # setup.sh reads the pin from .env itself.
+    if [[ ${#SETUP_VERSION_ARGS[@]} -eq 0 && "$KEEP_ENV" != true && -n "$PREV_PIN" ]]; then
+        if [[ "$PREV_PIN" == *-py* ]]; then
+            SETUP_VERSION_ARGS=( -v "${PREV_PIN%%-py*}" )
+            if [[ ${#SETUP_PYTHON_ARGS[@]} -eq 0 ]]; then
+                SETUP_PYTHON_ARGS=( -p "${PREV_PIN##*-py}" )
+            fi
+        else
+            SETUP_VERSION_ARGS=( -v "$PREV_PIN" )
+        fi
+        echo ""
+        echo "Keeping the previous version from .env (NAUTOBOT_VERSION=${PREV_PIN})."
+    fi
     echo ""
     # Use ${arr[*]:-} for the display, and the ${arr[@]+"${arr[@]}"} idiom for
     # the exec.  Older bash (e.g. macOS's bundled 3.2) treats expansion of an

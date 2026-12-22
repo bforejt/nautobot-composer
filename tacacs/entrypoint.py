@@ -118,18 +118,23 @@ def ad_tls_kwargs():
 
 
 def configure_ad_urls(verify):
-    """With certificate validation on, never let a plain ldap:// URL carry the
-    bind and user passwords in cleartext: the module's STARTTLS branch is
-    unreachable, so ldap:// means cleartext simple binds.  Drop such URLs
-    from LDAP_HOSTS (fail closed) and say so."""
+    """With certificate validation on, accept only ldaps:// URLs.  Upstream
+    now runs a mandatory StartTLS on ldap:// (LDAP_SKIP_STARTTLS=0), but the
+    stack documents and probes ldaps:// only, so other URLs stay dropped from
+    LDAP_HOSTS (fail closed), with a log line."""
     urls = os.environ.get("TACACS_AD_URLS", "").split()
-    if not urls or not verify:
+    if not urls:
+        return
+    if not verify:
+        if any(u.lower().startswith("ldap://") for u in urls):
+            log("WARNING: ldap:// URLs use StartTLS (certificate not checked); a DC without "
+                "TLS refuses every login — there is no cleartext LDAP")
         return
     keep = [u for u in urls if u.lower().startswith("ldaps://")]
     for u in urls:
         if u not in keep:
-            log(f"ERROR: TACACS_AD_URLS entry '{u}' is not ldaps:// and is IGNORED: it would "
-                "send AD passwords in cleartext (use ldaps://, or TACACS_AD_TLS_VERIFY=false)")
+            log(f"ERROR: TACACS_AD_URLS entry '{u}' is not ldaps:// and is IGNORED: only "
+                "ldaps:// is supported with certificate validation (use ldaps://)")
     if not keep:
         log("ERROR: no usable ldaps:// URL left; every AD login will fail")
     # The module falls back to ldaps://localhost when LDAP_HOSTS is empty.
@@ -167,6 +172,10 @@ def configure_ad_tls():
     configure_ad_urls(kwargs is not None)
     configure_ad_groups()
     if kwargs is None:
+        if os.environ.get("TACACS_AD_URLS", "").strip():
+            # TACACS_AD_TLS_VERIFY=false.  The module validates unless
+            # TLS_OPTIONS says otherwise, so "off" must be explicit.
+            os.environ["TLS_OPTIONS"] = "validate=ssl.CERT_NONE"
         return None
     parts = ["validate=ssl.CERT_REQUIRED"]
     parts += [f"{k}={v!r}" for k, v in kwargs.items() if k != "validate"]
@@ -217,6 +226,31 @@ def render_loop(get_pid):
 
 
 def main():
+    # Forward termination signals so `docker stop` is graceful.  Installed
+    # first: as PID 1 a signal without a handler is ignored, so a SIGTERM
+    # during the boot render would otherwise wait for Docker's SIGKILL.
+    daemon = None
+
+    def forward(signum, _frame):
+        if daemon is None:
+            log(f"signal {signum} before tac_plus-ng started — exiting")
+            sys.exit(128 + signum)
+        try:
+            daemon.send_signal(signum)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+
+    # Devices without their own key file use the shared default key; an
+    # empty one would render 'key = ""', i.e. unencrypted TACACS+.  Compose
+    # can't require it (that would break every stack without this add-on),
+    # so refuse here.
+    if not os.environ.get("TACACS_DEFAULT_KEY", "").strip():
+        log("FATAL: TACACS_DEFAULT_KEY is empty — set it in .env "
+            "(./setup.sh --with-tacacs generates one)")
+        sys.exit(1)
+
     # Create the date-bucket parents the daemon writes into (it expands the
     # strftime path but does not mkdir -p the directory tree itself).
     for sub in ("log/acct", "log/access"):
@@ -224,14 +258,21 @@ def main():
 
     # First boot: materialise a config before the daemon starts.  With
     # Nautobot reachable this is already the real inventory; otherwise it is
-    # the safe seed (healthcheck user only).  A failed render with an existing
-    # last-good config is fine — we serve last-good.
-    if not render.render_once(None) and not os.path.exists(render.CURRENT_CFG):
-        log("FATAL: no last-good config and the seed render failed")
-        sys.exit(1)
+    # the safe seed (healthcheck user only).  A failed (or crashed) render
+    # with an existing last-good config is fine — we serve last-good.
+    try:
+        ok = render.render_once(None)
+    except Exception as exc:
+        log(f"boot render crashed ({exc!r})")
+        ok = False
+    if not ok:
+        if not os.path.exists(render.CURRENT_CFG):
+            log("FATAL: no last-good config and the seed render failed")
+            sys.exit(1)
+        log(f"boot render failed — starting with the last-good config {render.CURRENT_CFG}")
 
     tls_kwargs = configure_ad_tls()
-    if os.environ.get("TACACS_OPEN_DEFAULT", "true").strip().lower() == "true":
+    if os.environ.get("TACACS_OPEN_DEFAULT", "false").strip().lower() == "true":
         log("WARNING: TACACS_OPEN_DEFAULT=true: a catch-all client accepts ANY source IP "
             "holding the default key. Needed only on Docker Desktop (NAT hides device "
             "IPs); on a native Linux engine set it to false and tag devices in Nautobot")
@@ -240,15 +281,6 @@ def main():
     with open(PID_FILE, "w") as fh:
         fh.write(str(daemon.pid))
     log(f"tac_plus-ng started (pid {daemon.pid})")
-
-    # Forward termination signals so `docker stop` is graceful.
-    def forward(signum, _frame):
-        try:
-            daemon.send_signal(signum)
-        except OSError:
-            pass
-    signal.signal(signal.SIGTERM, forward)
-    signal.signal(signal.SIGINT, forward)
 
     threading.Thread(
         target=render_loop, args=(lambda: daemon.pid,), daemon=True

@@ -9,7 +9,6 @@ Reference: https://docs.nautobot.com/projects/core/en/stable/user-guide/administ
 
 import os
 import re
-import sys
 
 import nautobot
 from nautobot.core.settings import *  # noqa: F403  pylint: disable=wildcard-import,unused-wildcard-import
@@ -19,23 +18,56 @@ from nautobot.core.settings_funcs import is_truthy, parse_redis_connection
 # Debug & Testing
 # ---------------------------------------------------------------------------
 DEBUG = is_truthy(os.getenv("NAUTOBOT_DEBUG", "False"))
-TESTING = len(sys.argv) > 1 and sys.argv[1] == "test"
+
+
+def _env_int(name, default):
+    """Integer environment variable; unset or blank means the default."""
+    value = os.getenv(name, "").strip()
+    return int(value) if value else default
+
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-LOG_LEVEL = os.getenv("NAUTOBOT_LOG_LEVEL", "INFO")
+# Core builds LOGGING before this file runs, so the level is applied to it
+# here (assigning LOG_LEVEL alone changes nothing).  NAUTOBOT_DEBUG=True
+# always logs at DEBUG (generated .env files carry NAUTOBOT_LOG_LEVEL=INFO);
+# an unknown level falls back to INFO rather than stopping Nautobot.
+LOG_LEVEL = os.getenv("NAUTOBOT_LOG_LEVEL", "").strip().upper()
+if DEBUG:
+    LOG_LEVEL = "DEBUG"
+elif LOG_LEVEL not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+    LOG_LEVEL = "INFO"
+if "nautobot" in LOGGING.get("loggers", {}):  # noqa: F405
+    LOGGING["loggers"]["nautobot"]["level"] = LOG_LEVEL  # noqa: F405
+    for _handler in LOGGING.get("handlers", {}).values():  # noqa: F405
+        _handler["level"] = LOG_LEVEL
 
 # ---------------------------------------------------------------------------
 # Security
 # ---------------------------------------------------------------------------
-ALLOWED_HOSTS = os.getenv("NAUTOBOT_ALLOWED_HOSTS", "*").split(",")
+# Comma- or space-separated.  Unless it is '*', the names the stack itself
+# uses are always added: the healthcheck calls http://localhost:8080, and
+# tacacs / answer-service call http://nautobot:8080.  Without them, setting
+# only the public name keeps Nautobot unhealthy and the stack from starting.
+ALLOWED_HOSTS = re.split(r"[,\s]+", os.getenv("NAUTOBOT_ALLOWED_HOSTS", "*").strip())
+ALLOWED_HOSTS = [host for host in ALLOWED_HOSTS if host] or ["*"]
+if "*" not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS += [host for host in ("localhost", "127.0.0.1", "[::1]", "nautobot") if host not in ALLOWED_HOSTS]
 SECRET_KEY = os.getenv("NAUTOBOT_SECRET_KEY")
 
-# Session and CSRF security — uncomment when behind a TLS-terminating proxy:
-# CSRF_TRUSTED_ORIGINS = ["https://nautobot.example.com"]
-# SESSION_COOKIE_SECURE = True
-# CSRF_COOKIE_SECURE = True
+# Browsers only reach Nautobot over HTTPS (443 here, or the Caddy overlay),
+# so the session and CSRF cookies are never sent over plain HTTP — e.g. to
+# the firmware server's port 80 on the same host.  The internal HTTP port
+# (8080) is used by containers with API tokens, not cookies.
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+# Tell browsers to use HTTPS only for this host (seconds; 0 = off).  Leave
+# it off until the certificate is the one you keep: browsers then refuse
+# a certificate warning for that long.
+SECURE_HSTS_SECONDS = _env_int("NAUTOBOT_HSTS_SECONDS", 0)
+# Behind a proxy on another name (e.g. the Caddy overlay), list its origin
+# in NAUTOBOT_CSRF_TRUSTED_ORIGINS (read by Nautobot core).
 
 # ---------------------------------------------------------------------------
 # Database — PostgreSQL
@@ -47,7 +79,7 @@ DATABASES = {
         "PASSWORD": os.getenv("NAUTOBOT_DB_PASSWORD", ""),
         "HOST": os.getenv("NAUTOBOT_DB_HOST", "db"),
         "PORT": os.getenv("NAUTOBOT_DB_PORT", "5432"),
-        "CONN_MAX_AGE": int(os.getenv("NAUTOBOT_DB_CONN_MAX_AGE", "300")),
+        "CONN_MAX_AGE": _env_int("NAUTOBOT_DB_CONN_MAX_AGE", 300),
         "ENGINE": os.getenv("NAUTOBOT_DB_ENGINE", "django.db.backends.postgresql"),
     }
 }
@@ -55,34 +87,22 @@ DATABASES = {
 # ---------------------------------------------------------------------------
 # Redis — Caching & Celery Broker
 # ---------------------------------------------------------------------------
-CACHES = {
-    "default": {
-        "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": parse_redis_connection(redis_database=0),
-        "TIMEOUT": 300,
-        "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
-        },
-    }
-}
-
-CACHEOPS_REDIS = parse_redis_connection(redis_database=1)
-
-# Celery settings are driven by environment variables by default.
-# They use CACHES["default"]["LOCATION"] unless overridden.
+# Nautobot core's defaults are used: the cache in Redis DB 1, the Celery
+# broker in DB 0 (NAUTOBOT_REDIS_* variables).  Keep them apart: every
+# container start clears the cache (post_upgrade), which empties its whole
+# Redis database — in DB 0 that would delete queued jobs.
 
 # ---------------------------------------------------------------------------
 # Nautobot Application Settings
 # ---------------------------------------------------------------------------
 
-# Metrics endpoint (/metrics) for Prometheus scraping.
+# Metrics endpoint (/metrics) for Prometheus scraping.  It requires a
+# login or API token unless NAUTOBOT_METRICS_AUTHENTICATED=False.
 METRICS_ENABLED = is_truthy(os.getenv("NAUTOBOT_METRICS_ENABLED", "True"))
+METRICS_AUTHENTICATED = is_truthy(os.getenv("NAUTOBOT_METRICS_AUTHENTICATED", "True"))
 
-# Maximum page size for REST API list endpoints (0 = unlimited).
-MAX_PAGE_SIZE = int(os.getenv("NAUTOBOT_MAX_PAGE_SIZE", "0"))
-
-# Hide restricted UI elements from users who lack permissions.
-HIDE_RESTRICTED_UI = is_truthy(os.getenv("NAUTOBOT_HIDE_RESTRICTED_UI", "True"))
+# Maximum page size for REST API list endpoints: Nautobot's default (1000)
+# unless NAUTOBOT_MAX_PAGE_SIZE is set (read by core; 0 = unlimited).
 
 # Opt out of anonymous installation metrics.
 INSTALLATION_METRICS_ENABLED = is_truthy(
@@ -215,13 +235,17 @@ if SSO_BACKEND:
     # The stack only serves HTTPS (443 here, or the Caddy overlay), so the
     # redirect URI registered in Entra is always https://.
     SOCIAL_AUTH_REDIRECT_IS_HTTPS = True
+    # Roles are synced only at login: removing someone's Entra role takes
+    # effect when their session ends.  Sessions last 12 hours with SSO
+    # (Nautobot's default is 2 weeks) unless NAUTOBOT_SESSION_COOKIE_AGE is set.
+    SESSION_COOKIE_AGE = _env_int("NAUTOBOT_SESSION_COOKIE_AGE", 43200)
 
 # ---------------------------------------------------------------------------
 # NAPALM (optional) — used by some Apps for device interaction
 # ---------------------------------------------------------------------------
 NAPALM_USERNAME = os.getenv("NAPALM_USERNAME", "")
 NAPALM_PASSWORD = os.getenv("NAPALM_PASSWORD", "")
-NAPALM_TIMEOUT = int(os.getenv("NAPALM_TIMEOUT", "30"))
+NAPALM_TIMEOUT = _env_int("NAPALM_TIMEOUT", 30)
 
 # ---------------------------------------------------------------------------
 # Apps (Plugins)

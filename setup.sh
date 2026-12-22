@@ -69,6 +69,18 @@ FIRMWARE_URL=""
 ASVC_PIN=""
 
 while [[ $# -gt 0 ]]; do
+    # Arguments are parsed before 'set -u': without this check a missing
+    # value made 'shift 2' fail and the loop spin forever.
+    case "$1" in
+        -v|--version|-p|--python)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                example=3.12
+                [[ "$1" == -v || "$1" == --version ]] && example=3.3
+                echo "ERROR: $1 needs a value (e.g. $1 ${example})." >&2
+                exit 1
+            fi
+            ;;
+    esac
     case "$1" in
         -v|--version)
             NAUTOBOT_VERSION="$2"
@@ -466,11 +478,20 @@ echo "[1/7] Loading configuration..."
 
 NAUTOBOT_UID=999
 NAUTOBOT_GID=999
+# Image for the short-lived helper containers (chown/chmod of bind mounts,
+# hashing).  Pinned, so they don't run whatever 'alpine:latest' is today.
+HELPER_IMAGE="${HELPER_IMAGE:-alpine:3.24}"
 
-# Compose project name — derived from directory name, same as Docker Compose.
+# Compose project name, resolved the way Compose (and reset.sh) does:
+# COMPOSE_PROJECT_NAME from the shell, else from .env, else the directory
+# name; lower-cased, invalid characters dropped.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(basename "$SCRIPT_DIR")"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(echo "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+if [[ -z "$PROJECT_NAME" && -r "${SCRIPT_DIR}/.env" ]]; then
+    PROJECT_NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "${SCRIPT_DIR}/.env" | tail -n 1 | tr -d "\"' \r")" || PROJECT_NAME=""
+fi
+PROJECT_NAME="$(echo "${PROJECT_NAME:-$PROJECT_DIR}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
 
 ENV_FILE="${SCRIPT_DIR}/.env"
 
@@ -549,7 +570,7 @@ generate_alphanum() {
     local len="${1:-8}"
     # Read extra bytes to ensure we get enough alphanumeric chars after filtering.
     local result
-    result="$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'a-zA-Z0-9' | head -c "$len")" || true
+    result="$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'a-zA-Z0-9' | head -c "$len")" || true
     if [[ ${#result} -lt $len ]]; then
         echo "ERROR: Failed to generate ${len}-char alphanumeric string." >&2
         exit 1
@@ -564,11 +585,13 @@ generate_alphanum() {
 # failure — callers check for an empty result.
 sha512_crypt() {
     local pw="$1" h
-    if openssl passwd -6 "probe" >/dev/null 2>&1; then
-        h="$(openssl passwd -6 "$pw" 2>/dev/null)" || h=""
+    # The password goes in on stdin / by environment name, never on a
+    # command line (visible to every user in 'ps').
+    if printf 'probe\n' | openssl passwd -6 -stdin >/dev/null 2>&1; then
+        h="$(printf '%s\n' "$pw" | openssl passwd -6 -stdin 2>/dev/null)" || h=""
     else
-        h="$(docker run --rm -e PW="$pw" alpine sh -c \
-            'apk add --no-cache -q openssl >/dev/null 2>&1 && openssl passwd -6 "$PW"' 2>/dev/null)" || h=""
+        h="$(PW="$pw" docker run --rm -e PW "$HELPER_IMAGE" sh -c \
+            'apk add --no-cache -q openssl >/dev/null 2>&1 && printf "%s\n" "$PW" | openssl passwd -6 -stdin' 2>/dev/null)" || h=""
     fi
     [[ "$h" == \$6\$* ]] && printf '%s' "$h"
     # Always succeed: callers detect failure via the empty result, and a bare
@@ -771,7 +794,7 @@ env_value() {
 check_bind_file_readable() {
     docker run --rm --user "${NAUTOBOT_UID}:${NAUTOBOT_GID}" \
         -v "$1:/check:ro" \
-        alpine sh -c 'cat /check >/dev/null' &>/dev/null
+        "$HELPER_IMAGE" sh -c 'cat /check >/dev/null' &>/dev/null
 }
 
 # Keep only the PEM certificate blocks of a stream (drops bag attributes,
@@ -1083,7 +1106,7 @@ cert_check() {
 fix_cert_perms() {
     docker run --rm \
         -v "${CERTS_HOST_DIR}:/certs" \
-        alpine sh -c "
+        "$HELPER_IMAGE" sh -c "
             chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /certs
             chmod 750 /certs
             for f in /certs/*.crt /certs/*.crt.previous; do [ -f \"\$f\" ] && chmod 644 \"\$f\"; done
@@ -1633,15 +1656,22 @@ echo "  openssl:  $(openssl version)"
 
 # --- Validate the Nautobot image tag exists on Docker Hub ---
 DOCKER_HUB_URL="https://hub.docker.com/v2/repositories/networktocode/nautobot/tags/${NAUTOBOT_IMAGE_TAG}"
-HTTP_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "$DOCKER_HUB_URL")"
-if [[ "$HTTP_STATUS" != "200" ]]; then
+HTTP_STATUS="$(curl -s -m 15 -o /dev/null -w "%{http_code}" "$DOCKER_HUB_URL" 2>/dev/null)" || true
+if [[ "$HTTP_STATUS" == "200" ]]; then
+    echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Docker Hub)"
+elif [[ "$HTTP_STATUS" == "404" ]]; then
     echo "  FAIL: Image tag 'networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}' not found on Docker Hub." >&2
     echo "" >&2
     echo "  Check available tags at:" >&2
     echo "    https://hub.docker.com/r/networktocode/nautobot/tags" >&2
     exit 1
+elif docker image inspect "networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}" &>/dev/null; then
+    # Offline, proxied or rate-limited: a re-run must not need Docker Hub.
+    echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (Docker Hub unreachable, HTTP ${HTTP_STATUS:-000}; using the local copy)"
+else
+    echo "  WARN: could not check 'networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}' on Docker Hub (HTTP ${HTTP_STATUS:-000})"
+    echo "        and it is not here yet; the build will need to pull it."
 fi
-echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Docker Hub)"
 
 if [[ "$UPGRADE" == true ]]; then
     if [[ "$DRY_RUN" == true ]]; then
@@ -1763,6 +1793,7 @@ else
     echo "    DB_PASSWORD:        generated (${#DB_PASSWORD} chars)"
 
     SUPERUSER_PASSWORD="$(generate_alphanum 24)"
+    REDIS_PASSWORD="$(generate_alphanum 32)"
     echo "    SUPERUSER_PASSWORD: generated (${#SUPERUSER_PASSWORD} chars)"
 
     API_TOKEN="$(generate_api_token)"
@@ -1848,8 +1879,8 @@ NAUTOBOT_NETWORK_SUBNET=192.0.2.0/24
 NAUTOBOT_DEBUG=False
 NAUTOBOT_LOG_LEVEL=INFO
 NAUTOBOT_METRICS_ENABLED=True
+NAUTOBOT_METRICS_AUTHENTICATED=True
 NAUTOBOT_MAX_PAGE_SIZE=0
-NAUTOBOT_HIDE_RESTRICTED_UI=True
 NAUTOBOT_INSTALLATION_METRICS_ENABLED=False
 
 # ---------------------------------------------------------------------------
@@ -1871,7 +1902,7 @@ NAUTOBOT_DB_ENGINE=django.db.backends.postgresql
 # ---------------------------------------------------------------------------
 NAUTOBOT_REDIS_HOST=redis
 NAUTOBOT_REDIS_PORT=6379
-NAUTOBOT_REDIS_PASSWORD=
+NAUTOBOT_REDIS_PASSWORD=${REDIS_PASSWORD}
 NAUTOBOT_REDIS_SSL=False
 REDIS_MAXMEMORY=512mb
 
@@ -1896,6 +1927,7 @@ NAPALM_TIMEOUT=30
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
+FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
 FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
@@ -2020,6 +2052,7 @@ if [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE"; the
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
+FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
 FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
@@ -2048,6 +2081,43 @@ elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_ADMIN_PASSWORD=' "$ENV_FILE";
     printf '\nFIRMWARE_ADMIN_PASSWORD=%s\n' "$FW_ADMIN_PW" >> "$ENV_FILE"
     echo "  .env: FIRMWARE_ADMIN_PASSWORD generated and appended"
     echo "        Firmware UI admin password: ${FW_ADMIN_PW}  (user: see FIRMWARE_ADMIN_USER)"
+fi
+
+# Redis/Valkey password: .env files from before it was generated have it
+# empty (Valkey then accepts anyone on the Docker network).  Generate one
+# for the bundled Valkey only — an external Redis (NAUTOBOT_REDIS_HOST set
+# elsewhere) keeps whatever it is configured with.
+if [[ -f "$ENV_FILE" && -z "$(env_value NAUTOBOT_REDIS_PASSWORD)" \
+      && "$(env_value NAUTOBOT_REDIS_HOST)" =~ ^(redis)?$ ]]; then
+    if grep -qE '^NAUTOBOT_REDIS_PASSWORD=' "$ENV_FILE"; then
+        set_env_var NAUTOBOT_REDIS_PASSWORD "$(generate_alphanum 32)"
+    else
+        printf '\nNAUTOBOT_REDIS_PASSWORD=%s\n' "$(generate_alphanum 32)" >> "$ENV_FILE"
+    fi
+    echo "  .env: NAUTOBOT_REDIS_PASSWORD generated (Valkey now requires it)"
+    if [[ "$DO_START" != true ]] && docker inspect nautobot-redis &>/dev/null; then
+        echo "        The stack is running: apply it with a full 'docker compose up -d'"
+        echo "        (all services).  'up -d <service>' would restart Valkey with the"
+        echo "        password while the other containers keep the old, empty one."
+    fi
+fi
+
+# Older .env files have no FIRMWARE_ADMIN_BIND_ADDRESS, and Compose's
+# default is localhost: say so, rather than let the UI vanish silently.
+if [[ -f "$ENV_FILE" ]] && grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE" \
+        && ! grep -qE '^FIRMWARE_ADMIN_BIND_ADDRESS=' "$ENV_FILE"; then
+    printf '\n# Filebrowser admin UI (plain HTTP): localhost only by default.\nFIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1\n' >> "$ENV_FILE"
+    echo "  .env: FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 added: the firmware admin UI (port"
+    echo "        $(env_value FIRMWARE_FILEBROWSER_PORT)) now listens on this host only.  Use an SSH tunnel"
+    echo "        (ssh -L 8088:localhost:8088 <host>), or set a management IP there."
+fi
+
+# Older .env files have no NAUTOBOT_METRICS_AUTHENTICATED; /metrics now
+# needs a login or API token by default.  Write it down and say so.
+if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_METRICS_AUTHENTICATED=' "$ENV_FILE"; then
+    printf '\n# /metrics needs a login or API token; False = open to anyone who can reach it.\nNAUTOBOT_METRICS_AUTHENTICATED=True\n' >> "$ENV_FILE"
+    echo "  .env: NAUTOBOT_METRICS_AUTHENTICATED=True added: Prometheus scrapers of /metrics"
+    echo "        now need an API token (Authorization: Token <key>), or set it to False."
 fi
 
 # Backward-compat: older .env files predate the optional TACACS+ add-on, and a
@@ -2338,6 +2408,35 @@ EOF
 fi
 echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the stack: up -d, reboot, systemd)"
 
+# GitLab: compose pins GITLAB_VERSION (default 19.7.0-ce.0), where it used
+# to run 'latest'.  GitLab can't skip required upgrade stops or go back, so
+# an existing install must keep the version it runs now: pin that in .env.
+if [[ ",${NEW_PROFILES}," == *,gitlab,* && -z "$(env_value GITLAB_VERSION)" ]]; then
+    GL_IMAGE="$(docker inspect -f '{{.Image}}' nautobot-gitlab 2>/dev/null || true)"
+    if [[ -z "$GL_IMAGE" ]] && docker image inspect gitlab/gitlab-ce:latest &>/dev/null; then
+        GL_IMAGE="gitlab/gitlab-ce:latest"
+    fi
+    GL_VER=""
+    if [[ -n "$GL_IMAGE" ]]; then
+        GL_VER="$(docker run --rm --network none --entrypoint cat "$GL_IMAGE" \
+            /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '[:space:]')" || GL_VER=""
+    fi
+    if [[ "$GL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        if grep -qE '^GITLAB_VERSION=' "$ENV_FILE"; then
+            set_env_var GITLAB_VERSION "${GL_VER}-ce.0"
+        else
+            printf '\nGITLAB_VERSION=%s\n' "${GL_VER}-ce.0" >> "$ENV_FILE"
+        fi
+        echo "  .env: GITLAB_VERSION=${GL_VER}-ce.0 (the version installed here).  Upgrade GitLab"
+        echo "        by raising it one step at a time along GitLab's upgrade path."
+    elif docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
+        echo "  WARNING: GitLab data exists (${GITLAB_DATA_VOLUME}) but its version could not be read."
+        echo "           Set GITLAB_VERSION in .env to the version that created it (e.g. 18.10.3-ce.0)"
+        echo "           before 'docker compose up -d': otherwise 19.7.0-ce.0 is pulled, and"
+        echo "           GitLab can't skip required upgrade stops."
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # Entra ID SSO (--with-sso[=oidc|saml] / --without-sso)
 # ---------------------------------------------------------------------------
@@ -2403,7 +2502,9 @@ for vol in "${ALL_VOLUMES[@]}"; do
     if docker volume inspect "$vol" &>/dev/null; then
         echo "  $vol — already exists"
     else
-        docker volume create "$vol" >/dev/null
+        # The label lets reset.sh tell this project's volumes from another
+        # project's with the same name (e.g. gitlab_data).
+        docker volume create --label "com.nautobot-composer.project=${PROJECT_NAME}" "$vol" >/dev/null
         echo "  $vol — created"
     fi
 done
@@ -2423,7 +2524,7 @@ done
 docker run --rm \
     -v "${MEDIA_VOLUME}:/media" \
     -v "${GIT_VOLUME}:/git" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         mkdir -p ${MKDIR_ARGS}
         chown -R ${NAUTOBOT_UID}:${NAUTOBOT_GID} /media /git
     "
@@ -2435,7 +2536,7 @@ docker run --rm \
 mkdir -p "${JOBS_HOST_DIR}"
 docker run --rm \
     -v "${JOBS_HOST_DIR}:/jobs" \
-    alpine chown -R "${NAUTOBOT_UID}:${NAUTOBOT_GID}" /jobs
+    "$HELPER_IMAGE" chown -R "${NAUTOBOT_UID}:${NAUTOBOT_GID}" /jobs
 
 # Ensure the bind-mounted secrets/ directory exists with tight-but-usable
 # permissions: owner = the invoking host user (so 'add-secret.sh' and plain
@@ -2494,7 +2595,7 @@ fi
 
 docker run --rm \
     -v "${SECRETS_HOST_DIR}:/secrets" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets
         chmod 750 /secrets
         find /secrets -type d -exec chmod 750 {} +
@@ -2700,21 +2801,32 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
             echo "             Create it manually, e.g.:  openssl passwd -6 > secrets/root_password_hash"
         fi
     fi
+    # The container mounts these two files (not all of ./secrets).  A
+    # missing bind source would become an empty directory, so make sure
+    # both exist: an empty hash file reads as "not provisioned" (and is
+    # regenerated on the next run); root_ssh_keys is used only when
+    # ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys.
+    for f in "$ROOT_HASH_FILE" "${SECRETS_HOST_DIR}/root_ssh_keys"; do
+        [[ -d "$f" ]] && { rmdir "$f" 2>/dev/null || true; }
+        [[ -e "$f" ]] || (umask 077; : > "$f")
+    done
 
     # Ownership: a non-root answer-service container in the stack GID can read
     # the key/hash (640) while the host user keeps edit access — like ./secrets.
     docker run --rm \
         -v "${ASVC_CERT_DIR}:/tls" \
         -v "${SECRETS_HOST_DIR}:/secrets" \
-        alpine sh -c "
+        "$HELPER_IMAGE" sh -c "
             chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /tls
             chmod 750 /tls
             [ -f /tls/answer-service.crt ] && chmod 644 /tls/answer-service.crt
             [ -f /tls/answer-service.key ] && chmod 640 /tls/answer-service.key
-            if [ -f /secrets/root_password_hash ]; then
-                chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets/root_password_hash
-                chmod 640 /secrets/root_password_hash
-            fi
+            for f in /secrets/root_password_hash /secrets/root_ssh_keys; do
+                if [ -f \$f ]; then
+                    chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} \$f
+                    chmod 640 \$f
+                fi
+            done
             true
         "
 
@@ -2830,7 +2942,7 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
             echo "    secrets/answer_service_admin_token in sync."
         else
             printf '%s' "$FORGE_TOKEN" > "$FORGE_SECRET_FILE"
-            docker run --rm -v "${SECRETS_HOST_DIR}:/secrets" alpine sh -c "
+            docker run --rm -v "${SECRETS_HOST_DIR}:/secrets" "$HELPER_IMAGE" sh -c "
                 chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets/answer_service_admin_token
                 chmod 640 /secrets/answer_service_admin_token
                 true
@@ -2932,7 +3044,7 @@ docker run --rm \
     -v "${GIT_VOLUME}:/git" \
     -v "${JOBS_HOST_DIR}:/jobs" \
     -v "${SECRETS_HOST_DIR}:/secrets" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         echo '  ${MEDIA_VOLUME}  owner='\$(stat -c '%u:%g' /media);
         for d in /media/*/; do
             echo '    '\$(basename \$d)'/  owner='\$(stat -c '%u:%g' \$d);
@@ -2967,7 +3079,7 @@ if check_bind_file_readable "$CONFIG_HOST_FILE"; then
 else
     echo "  nautobot_config.py — NOT readable by container user (UID ${NAUTOBOT_UID})"
     echo "  Repairing: adding world-read (chmod o+r) via helper container..."
-    docker run --rm -v "${CONFIG_HOST_FILE}:/check" alpine chmod o+r /check || true
+    docker run --rm -v "${CONFIG_HOST_FILE}:/check" "$HELPER_IMAGE" chmod o+r /check || true
     if check_bind_file_readable "$CONFIG_HOST_FILE"; then
         echo "  Repaired — nautobot_config.py is now readable."
     else
