@@ -19,7 +19,12 @@
 #   ./setup.sh -v 3.0                 Nautobot 3.0 on Python 3.12
 #   ./setup.sh -v 2.4                 Nautobot 2.4 on Python 3.12
 #   ./setup.sh -v 3.3 -p 3.11        Nautobot 3.3 on Python 3.11
+#   ./setup.sh --upgrade              Back up, then move a running stack to
+#                                     the latest patch of its train
 #   ./setup.sh --debug                Enable bash trace (set -x)
+#
+# Without -v, an existing install keeps the version already in .env; the
+# 3.3 default applies to a new install.
 # =============================================================================
 
 # ---------------------------------------------------------------------------
@@ -27,7 +32,14 @@
 # ---------------------------------------------------------------------------
 NAUTOBOT_VERSION="3.3"
 PYTHON_VERSION="3.12"
+VERSION_EXPLICIT=false
+PYTHON_EXPLICIT=false
 DEBUG_MODE=false
+# --upgrade[=X.Y.Z]: in-place patch upgrade of a running stack (see the
+# "Patch upgrade" block below).  Empty target = latest patch of the train.
+UPGRADE=false
+UPGRADE_TARGET=""
+DRY_RUN=false
 DO_BUILD=false
 DO_START=false
 DO_WAIT=false
@@ -54,11 +66,27 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -v|--version)
             NAUTOBOT_VERSION="$2"
+            VERSION_EXPLICIT=true
             shift 2
             ;;
         -p|--python)
             PYTHON_VERSION="$2"
+            PYTHON_EXPLICIT=true
             shift 2
+            ;;
+        --upgrade|--upgrade=*)
+            UPGRADE=true
+            UPGRADE_TARGET="${1#--upgrade}"
+            UPGRADE_TARGET="${UPGRADE_TARGET#=}"
+            if [[ -n "$UPGRADE_TARGET" && ! "$UPGRADE_TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "ERROR: $1 — the target must be a patch release like --upgrade=3.3.1" >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
             ;;
         --build)
             DO_BUILD=true
@@ -176,10 +204,24 @@ Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--with-tacacs] [--with-sso[=oidc|saml]] [--firmware-url URL]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
+       ./setup.sh --upgrade[=X.Y.Z] [--dry-run]
 
 Options:
-  -v, --version VERSION   Nautobot version (default: 3.3)
-  -p, --python  PYTHON    Python version suffix (default: 3.12)
+  -v, --version VERSION   Nautobot version.  An existing install keeps the
+                          version in .env unless -v is given; a new install
+                          defaults to 3.3
+  -p, --python  PYTHON    Python version suffix (default: the one in .env,
+                          else 3.12)
+      --upgrade[=X.Y.Z]   In-place patch upgrade of a running stack: back up
+                          the database and media (./backup.sh), pull the
+                          PostgreSQL 17.x / Valkey 8.x patch images, rebuild
+                          on fresh base images, run the migrations once, and
+                          check the running version.  Bare --upgrade = latest
+                          patch of the train in .env (e.g. 3.3.0 -> 3.3.1).
+                          Stays on the train and never downgrades: a minor or
+                          major move is -v (README: Upgrade Nautobot).
+                          GitLab and the answer service are not touched
+      --dry-run           With --upgrade: print the plan, change nothing
       --with-gitlab       Enable the GitLab add-on: adds 'gitlab' to
                           COMPOSE_PROFILES in .env, so it starts with the
                           stack ('up -d', reboot, systemd unit)
@@ -202,10 +244,8 @@ Options:
                           (ANSWER_SERVICE_VERSION), e.g. v0.1.0.  The
                           nautobot-proxmox jobs refuse a service older than
                           they require, so after a repo sync move the pin to
-                          a tag they accept and pull.  Pass -v too on an
-                          existing install (every run re-pins NAUTOBOT_VERSION
-                          to its default).  Written even when the profile is
-                          off (inert until it is enabled)
+                          a tag they accept and pull.  Written even when
+                          the profile is off (inert until it is enabled)
       --without-answer-service
                           Disable the answer-service add-on
       --enable-forge      Turn on the answer service's media forge (implies
@@ -292,9 +332,7 @@ Examples:
 
   # Move the answer service to a newer published tag (after syncing the
   # nautobot-proxmox jobs — they refuse an older service), then pull it.
-  # Pass -v on an existing install: every run re-pins NAUTOBOT_VERSION to its
-  # default (editing ANSWER_SERVICE_VERSION in .env by hand avoids that).
-  ./setup.sh -v 3.3 --answer-service-version v0.2.0
+  ./setup.sh --answer-service-version v0.2.0
   docker compose pull answer-service && docker compose up -d
 
   # Enable the firmware server on an existing install and start it.
@@ -303,6 +341,10 @@ Examples:
   # Same, but pin the device-facing download URL instead of auto-detecting
   # the host IP (multi-homed host, or a CA-certified DNS name).
   ./setup.sh --with-firmware --firmware-url http://192.0.2.10/images/ --start
+
+  # Patch upgrade of a running stack (backs up first; e.g. 3.3.0 -> 3.3.1).
+  ./setup.sh --upgrade --dry-run     # show the plan
+  ./setup.sh --upgrade
 
   # Switch to a different Nautobot version on an existing install.
   ./setup.sh -v 3.0 --build --start --wait
@@ -326,6 +368,23 @@ HELP
             ;;
     esac
 done
+
+if [[ "$DRY_RUN" == true && "$UPGRADE" != true ]]; then
+    echo "ERROR: --dry-run only applies to --upgrade." >&2
+    exit 1
+fi
+if [[ "$UPGRADE" == true ]]; then
+    if [[ "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true ]]; then
+        echo "ERROR: --upgrade stays on the train and Python version in .env, so it takes" >&2
+        echo "       no -v / -p.  To change trains: ./setup.sh -v <train> --build --start --wait" >&2
+        echo "       (README: Upgrade Nautobot (major version))." >&2
+        exit 1
+    fi
+    # An upgrade is build + start + wait; see the "Patch upgrade" block.
+    DO_BUILD=true
+    DO_START=true
+    DO_WAIT=true
+fi
 
 # --wait without --start is meaningless; treat it as an alias for the pair.
 if [[ "$DO_WAIT" == true && "$DO_START" != true ]]; then
@@ -406,7 +465,6 @@ MEDIA_SUBDIRS=(
 echo "  Project name:  $PROJECT_NAME"
 echo "  Script dir:    $SCRIPT_DIR"
 echo "  .env file:     $ENV_FILE"
-echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}"
 
 # ---------------------------------------------------------------------------
 # Helper: generate random strings
@@ -626,6 +684,168 @@ env_value() {
 }
 
 # ---------------------------------------------------------------------------
+# Version selection
+# ---------------------------------------------------------------------------
+# -v / -p win.  Otherwise an existing install keeps the image tag already in
+# .env, so a run that only adds a profile (or turns on SSO) never moves the
+# stack to another train; the 3.3 default applies to a new install.
+ENV_PIN="$(env_value NAUTOBOT_VERSION)"
+if [[ -n "$ENV_PIN" && "$VERSION_EXPLICIT" != true ]]; then
+    if [[ "$ENV_PIN" == *-py* ]]; then
+        NAUTOBOT_VERSION="${ENV_PIN%%-py*}"
+        [[ "$PYTHON_EXPLICIT" == true ]] || PYTHON_VERSION="${ENV_PIN##*-py}"
+    else
+        NAUTOBOT_VERSION="$ENV_PIN"
+    fi
+    if [[ "$ENV_PIN" != *-py* && "$PYTHON_EXPLICIT" != true ]]; then
+        NAUTOBOT_IMAGE_TAG="$ENV_PIN"
+    else
+        NAUTOBOT_IMAGE_TAG="${NAUTOBOT_VERSION}-py${PYTHON_VERSION}"
+    fi
+    echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (from .env; -v changes it)"
+else
+    echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}"
+fi
+# What [4/7] writes to .env.  The same as the image tag, except that a patch
+# upgrade of a floating train keeps the floating pin (see below).
+PIN_TAG="$NAUTOBOT_IMAGE_TAG"
+
+# The Nautobot version the running container reports ("" if unknown).
+running_nautobot_version() {
+    local out v
+    out="$(docker exec nautobot nautobot-server version 2>/dev/null || true)"
+    v="$(printf '%s\n' "$out" | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1)"
+    [[ -n "$v" ]] || v="$(printf '%s\n' "$out" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true)"
+    printf '%s' "${v//[^0-9.]/}"
+}
+
+# ---------------------------------------------------------------------------
+# Patch upgrade (--upgrade[=X.Y.Z]) — resolve and check; nothing written yet
+# ---------------------------------------------------------------------------
+# Order of the whole upgrade: these checks and the plan; the SSO and Docker
+# Hub checks below, against the exact target; ./backup.sh (abort on
+# failure); tag the running images for rollback; the usual [3/7]-[7/7];
+# pull db/redis and build with --pull (.env is put back if the run stops
+# before the build succeeds); stop the Celery workers and start Nautobot
+# alone, so the migrations run once while no old worker touches the new
+# schema; wait for healthy; start the rest; check the running version.
+UP_ENV_REVERT=""
+UP_STARTED=false
+UP_IMAGE_REFS=()
+if [[ "$UPGRADE" == true ]]; then
+    up_refuse() {
+        echo "ERROR: $1" >&2
+        shift
+        local line
+        for line in "$@"; do echo "       $line" >&2; done
+        echo "       Nothing was changed." >&2
+        exit 1
+    }
+    echo ""
+    echo "Patch upgrade (--upgrade): checking the running stack..."
+    [[ -f "$ENV_FILE" ]] || up_refuse "--upgrade needs an existing install (no .env here)." \
+        "For a new install: ./setup.sh --build --start --wait"
+    if ! command -v docker &>/dev/null || ! command -v curl &>/dev/null; then
+        up_refuse "--upgrade needs docker and curl in PATH."
+    fi
+    if [[ ! "$ENV_PIN" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?-py([0-9]+\.[0-9]+)$ ]]; then
+        up_refuse "NAUTOBOT_VERSION in .env is '${ENV_PIN}'; --upgrade expects a train or patch" \
+            "tag such as 3.3-py3.12 or 3.3.1-py3.12."
+    fi
+    UP_TRAIN="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    UP_PINNED_PATCH="${BASH_REMATCH[4]}"            # empty = floating train
+    UP_PY="${BASH_REMATCH[5]}"
+    for c in nautobot nautobot-db; do
+        if ! docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true; then
+            up_refuse "container '${c}' is not running.  --upgrade backs up and upgrades a running" \
+                "stack; start it first: docker compose up -d"
+        fi
+    done
+    UP_FROM="$(running_nautobot_version)"
+    if [[ ! "$UP_FROM" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        up_refuse "could not read the running Nautobot version" \
+            "(docker exec nautobot nautobot-server version)."
+    fi
+    UP_FROM_TRAIN="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    UP_FROM_PATCH="${BASH_REMATCH[3]}"
+    if [[ "$UP_FROM_TRAIN" != "$UP_TRAIN" ]]; then
+        up_refuse "Nautobot ${UP_FROM} is running, but .env selects the ${UP_TRAIN} train" \
+            "(NAUTOBOT_VERSION=${ENV_PIN}).  --upgrade only moves within a train.  If .env" \
+            "was changed on purpose, see README: Upgrade Nautobot (major version); if not," \
+            "set NAUTOBOT_VERSION=${UP_FROM_TRAIN}-py${UP_PY} in .env and re-run."
+    fi
+
+    # Latest patch of the train, from Docker Hub's tag list (newest first,
+    # so the latest is on the first page even for long-lived trains).  Only
+    # X.Y.Z-pyP tags count: no pre-releases.
+    UP_TRAIN_RE="${UP_TRAIN//./\\.}"
+    UP_PY_RE="${UP_PY//./\\.}"
+    UP_LATEST_PATCH="$(curl -fsS --max-time 30 \
+        "https://hub.docker.com/v2/repositories/networktocode/nautobot/tags?page_size=100&ordering=last_updated&name=${UP_TRAIN}." 2>/dev/null \
+        | grep -oE "\"name\": *\"${UP_TRAIN_RE}\.[0-9]+-py${UP_PY_RE}\"" \
+        | sed -E "s/.*\"${UP_TRAIN_RE}\.([0-9]+)-py.*/\1/" | sort -n | tail -1 || true)"
+
+    if [[ -n "$UPGRADE_TARGET" ]]; then
+        if [[ "${UPGRADE_TARGET%.*}" != "$UP_TRAIN" ]]; then
+            up_refuse "--upgrade=${UPGRADE_TARGET} is not on the running ${UP_TRAIN} train (Nautobot ${UP_FROM})." \
+                "--upgrade applies patch releases only; for a minor or major move see" \
+                "README: Upgrade Nautobot (major version)."
+        fi
+        UP_TO_PATCH="${UPGRADE_TARGET##*.}"
+    elif [[ -n "$UP_LATEST_PATCH" ]]; then
+        UP_TO_PATCH="$UP_LATEST_PATCH"
+    else
+        up_refuse "could not look up the latest ${UP_TRAIN} release on Docker Hub." \
+            "Name the target instead, e.g. --upgrade=${UP_TRAIN}.<patch>"
+    fi
+    UP_TO="${UP_TRAIN}.${UP_TO_PATCH}"
+    if (( 10#$UP_TO_PATCH < 10#$UP_FROM_PATCH )); then
+        up_refuse "${UP_TO} is older than the running ${UP_FROM}; --upgrade never downgrades." \
+            "To go back after an upgrade, use the rollback steps it printed" \
+            "(README: Upgrade Nautobot (patch release))."
+    fi
+
+    # .env keeps its pin style: a floating train stays floating when the
+    # target is its latest patch (the --pull build fetches exactly that);
+    # an exact pin, or an older target, is written as the exact tag.
+    if [[ -z "$UP_PINNED_PATCH" && "$UP_TO_PATCH" == "$UP_LATEST_PATCH" ]]; then
+        PIN_TAG="${UP_TRAIN}-py${UP_PY}"
+    else
+        PIN_TAG="${UP_TO}-py${UP_PY}"
+    fi
+    # The checks below (SSO floor, Docker Hub) judge the exact release.
+    NAUTOBOT_VERSION="$UP_TO"
+    PYTHON_VERSION="$UP_PY"
+    NAUTOBOT_IMAGE_TAG="${UP_TO}-py${UP_PY}"
+
+    UP_FREE_KB="$(df -Pk "$SCRIPT_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    echo ""
+    echo "  Upgrade plan:"
+    echo "    Nautobot     ${UP_FROM} -> ${UP_TO}   (.env: NAUTOBOT_VERSION=${PIN_TAG})"
+    if [[ "$UP_TO" == "$UP_FROM" ]]; then
+        echo "                 already on ${UP_TO}: the run still refreshes the PostgreSQL / Valkey"
+        echo "                 patch images and rebuilds on fresh base images"
+    fi
+    if [[ -n "$UP_LATEST_PATCH" && "$UP_TO_PATCH" != "$UP_LATEST_PATCH" ]]; then
+        echo "                 (the latest on the ${UP_TRAIN} train is ${UP_TRAIN}.${UP_LATEST_PATCH})"
+    fi
+    echo "    1. back up the database and media with ./backup.sh (abort if it fails)"
+    echo "    2. pull PostgreSQL 17.x and Valkey 8.x; rebuild Nautobot and the other"
+    echo "       locally built images on fresh base images (--pull)"
+    echo "    3. stop the Celery workers; start Nautobot alone (it runs the database"
+    echo "       migrations) and wait until it is healthy"
+    echo "    4. start the rest of the stack and check the running version"
+    echo "    Not touched: GitLab (needs its own upgrade path and backup), the answer"
+    echo "    service (pinned by ANSWER_SERVICE_VERSION), the firmware Filebrowser"
+    if [[ "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
+        echo "    Free disk where the backup goes: $(( UP_FREE_KB / 1048576 )) GB"
+        if (( UP_FREE_KB < 5 * 1048576 )); then
+            echo "    WARNING: under 5 GB free — the backup and the image rebuild may not fit." >&2
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Entra ID SSO pre-check — before anything is written
 # ---------------------------------------------------------------------------
 # NAUTOBOT_SSO_BACKEND persists in .env, so check the state this run WOULD
@@ -791,6 +1011,80 @@ if [[ "$HTTP_STATUS" != "200" ]]; then
     exit 1
 fi
 echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Docker Hub)"
+
+if [[ "$UPGRADE" == true ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+        echo ""
+        echo "Dry run: the upgrade checks passed.  Nothing was changed."
+        echo "Run './setup.sh --upgrade${UPGRADE_TARGET:+=$UPGRADE_TARGET}' to upgrade."
+        exit 0
+    fi
+
+    # Back up before anything is written; a failed backup stops the upgrade.
+    echo ""
+    echo "Backing up before the upgrade (./backup.sh)..."
+    UP_BACKUP_LOG="$(mktemp)"
+    if ! "${SCRIPT_DIR}/backup.sh" 2>&1 | tee "$UP_BACKUP_LOG"; then
+        rm -f "$UP_BACKUP_LOG"
+        echo "ERROR: the backup failed, so the upgrade did not start.  The stack and .env" >&2
+        echo "       were not touched." >&2
+        exit 1
+    fi
+    UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+    UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+    rm -f "$UP_BACKUP_LOG"
+    if [[ -z "$UP_DB_BACKUP" || -z "$UP_MEDIA_BACKUP" ]]; then
+        echo "ERROR: backup.sh finished without reporting both a database and a media file," >&2
+        echo "       so the upgrade did not start.  The stack and .env were not touched." >&2
+        exit 1
+    fi
+
+    # Keep the running images under a rollback tag: costs no disk, and a
+    # rollback is a retag rather than a rebuild (the rebuilt apps would not
+    # be the same versions).
+    UP_ROLLBACK_TAG="pre-upgrade-${UP_FROM}"
+    for c in nautobot nautobot-celery-worker nautobot-celery-beat; do
+        up_id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null || true)"
+        up_ref="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)"
+        [[ -n "$up_id" && -n "$up_ref" ]] || continue
+        up_repo="$up_ref"
+        [[ "${up_ref##*/}" == *:* ]] && up_repo="${up_ref%:*}"
+        docker tag "$up_id" "${up_repo}:${UP_ROLLBACK_TAG}"
+        UP_IMAGE_REFS+=( "${up_repo}:${UP_ROLLBACK_TAG}=${up_ref}" )
+    done
+
+    print_rollback() {
+        local r
+        echo "  To roll back to ${UP_FROM}:"
+        echo "    docker compose stop nautobot celery_worker celery_beat"
+        if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+            for r in "${UP_IMAGE_REFS[@]}"; do
+                echo "    docker tag ${r%%=*} ${r#*=}"
+            done
+        fi
+        echo "    set NAUTOBOT_VERSION=${UP_FROM}-py${UP_PY} in .env (a later --build then stays on ${UP_FROM})"
+        echo "    ./restore.sh --db-file '${UP_DB_BACKUP}' --media-file '${UP_MEDIA_BACKUP}'"
+        echo "    docker compose up -d"
+    }
+    # Until the new images are built, a stopped run puts the old pin back in
+    # .env (the old containers are still running).  After that, it prints
+    # the rollback steps.
+    upgrade_on_exit() {
+        local rc=$?
+        if [[ -n "$UP_ENV_REVERT" && -f "$ENV_FILE" ]]; then
+            set_env_var NAUTOBOT_VERSION "$UP_ENV_REVERT"
+            echo "  .env: NAUTOBOT_VERSION put back to ${UP_ENV_REVERT}; the stack still runs ${UP_FROM}." >&2
+        elif [[ "$UP_STARTED" == true && $rc -ne 0 ]]; then
+            echo "" >&2
+            echo "The upgrade did not finish.  Backups: ${UP_DB_BACKUP}" >&2
+            echo "                                  ${UP_MEDIA_BACKUP}" >&2
+            print_rollback >&2
+        fi
+        exit "$rc"
+    }
+    UP_ENV_REVERT="$ENV_PIN"
+    trap upgrade_on_exit EXIT
+fi
 
 # ---------------------------------------------------------------------------
 # Generate .env file
@@ -1022,13 +1316,13 @@ echo "[4/7] Configuring Nautobot version..."
 # switch and showed up as uncommitted changes in `git status`.
 if [[ -f "$ENV_FILE" ]] && grep -qE '^NAUTOBOT_VERSION=' "$ENV_FILE"; then
     # Update existing line.
-    sed -i.bak "s|^NAUTOBOT_VERSION=.*|NAUTOBOT_VERSION=${NAUTOBOT_IMAGE_TAG}|" "$ENV_FILE"
+    sed -i.bak "s|^NAUTOBOT_VERSION=.*|NAUTOBOT_VERSION=${PIN_TAG}|" "$ENV_FILE"
     rm -f "${ENV_FILE}.bak"
-    echo "  .env: NAUTOBOT_VERSION → ${NAUTOBOT_IMAGE_TAG}"
+    echo "  .env: NAUTOBOT_VERSION → ${PIN_TAG}"
 elif [[ -f "$ENV_FILE" ]]; then
     # Append to an existing .env that predates this scheme.
-    printf '\nNAUTOBOT_VERSION=%s\n' "$NAUTOBOT_IMAGE_TAG" >> "$ENV_FILE"
-    echo "  .env: NAUTOBOT_VERSION appended (${NAUTOBOT_IMAGE_TAG})"
+    printf '\nNAUTOBOT_VERSION=%s\n' "$PIN_TAG" >> "$ENV_FILE"
+    echo "  .env: NAUTOBOT_VERSION appended (${PIN_TAG})"
 fi
 
 # Backward-compat: older .env files won't have NAUTOBOT_ENV.  Append it as
@@ -2011,6 +2305,25 @@ echo "Setup complete."
 
 if [[ "$DO_BUILD" == true ]]; then
     echo ""
+    # --pull refreshes the base images.  With SSO on, a floating train cached
+    # locally (e.g. an old 2.4) can predate the release SSO needs, and
+    # Nautobot would then refuse to start; an upgrade needs the new release.
+    PULL_FLAG=""
+    PULL_WHY=""
+    if [[ "$UPGRADE" == true ]]; then
+        PULL_FLAG="--pull"
+        PULL_WHY="fresh base images for the upgrade"
+        echo "Pulling the PostgreSQL and Valkey patch images (docker compose pull db redis)..."
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" pull db redis
+        echo ""
+    elif [[ "$VERSION_EXPLICIT" == true ]]; then
+        # -v picks a train: build on its current release, not a cached one.
+        PULL_FLAG="--pull"
+        PULL_WHY="-v given"
+    elif [[ -n "$SSO_BACKEND" ]]; then
+        PULL_FLAG="--pull"
+        PULL_WHY="SSO is on"
+    fi
     # The answer service is PULLED at its pin (docker-compose.yml: image +
     # pull_policy missing); its build section is only the registry-unreachable
     # fallback.  A bare `compose build` would build it from the git tag and
@@ -2028,27 +2341,31 @@ if [[ "$DO_BUILD" == true ]]; then
             BUILD_SERVICES+=( "$svc" )
         done < <(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" config --services)
         if [[ ${#BUILD_SERVICES[@]} -gt 0 ]]; then
-            # --pull with SSO on: see the comment in the branch below.
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${SSO_BACKEND:+--pull} "${BUILD_SERVICES[@]}"
+            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${PULL_FLAG} "${BUILD_SERVICES[@]}"
         fi
     else
-        # With SSO on, refresh the base image: a floating train cached
-        # locally (e.g. an old 2.4) can predate the release SSO needs, and
-        # Nautobot would then refuse to start.
-        if [[ -n "$SSO_BACKEND" ]]; then
-            echo "Building the Nautobot image (docker compose build --pull — SSO is on)..."
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build --pull
-        else
-            echo "Building the Nautobot image (docker compose build)..."
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build
-        fi
+        echo "Building the Nautobot image (docker compose build${PULL_FLAG:+ ${PULL_FLAG} — ${PULL_WHY}})..."
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build ${PULL_FLAG}
     fi
+    # Upgrade: the new images exist, so .env keeps the new pin from here on.
+    UP_ENV_REVERT=""
 fi
 
 if [[ "$DO_START" == true ]]; then
     echo ""
-    echo "Starting the stack (docker compose up -d)..."
-    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+    if [[ "$UPGRADE" == true ]]; then
+        # Migrations run in each Nautobot container's entrypoint
+        # (post_upgrade).  Start Nautobot alone so they run once, with no
+        # old-version worker running against the new schema meanwhile.
+        UP_STARTED=true
+        echo "Stopping the Celery workers, then starting Nautobot alone (it runs the"
+        echo "  database migrations; db and redis are recreated on their new images)..."
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" stop celery_worker celery_beat
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d nautobot
+    else
+        echo "Starting the stack (docker compose up -d)..."
+        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+    fi
 fi
 
 if [[ "$DO_WAIT" == true ]]; then
@@ -2101,6 +2418,43 @@ if [[ "$DO_WAIT" == true ]]; then
         fi
         sleep 5
     done
+fi
+
+if [[ "$UPGRADE" == true ]]; then
+    echo ""
+    echo "Starting the rest of the stack (docker compose up -d)..."
+    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+    UP_NOW="$(running_nautobot_version)"
+    UP_DOWN=()
+    for c in nautobot-celery-worker nautobot-celery-beat; do
+        docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true || UP_DOWN+=( "$c" )
+    done
+    echo ""
+    if [[ "$UP_NOW" != "$UP_TO" ]]; then
+        echo "ERROR: Nautobot reports '${UP_NOW:-unknown}', not ${UP_TO}." >&2
+        if [[ "$PIN_TAG" != *.*.*-py* ]]; then
+            echo "       Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
+            echo "       './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
+        fi
+        exit 1
+    fi
+    if [[ ${#UP_DOWN[@]} -gt 0 ]]; then
+        echo "ERROR: Nautobot ${UP_TO} is up, but not running: ${UP_DOWN[*]}" >&2
+        echo "       Check: docker compose logs --tail 100 celery_worker celery_beat" >&2
+        exit 1
+    fi
+    UP_STARTED=false
+    echo "Upgrade complete: Nautobot ${UP_FROM} -> ${UP_TO}."
+    echo "  Backups: ${UP_DB_BACKUP}"
+    echo "           ${UP_MEDIA_BACKUP}"
+    print_rollback
+    echo "  Once you are happy with ${UP_TO}, free the old images:"
+    if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+        for r in "${UP_IMAGE_REFS[@]}"; do
+            echo "    docker image rm ${r%%=*}"
+        done
+    fi
+    echo "  Backups are not pruned automatically: clear old ones from ./backups/ yourself."
 fi
 
 # ---------------------------------------------------------------------------
@@ -2189,7 +2543,7 @@ def enqueue(method, path, data, what):
                       f"request after {WORKER_WAIT} s. {detail_of(e)}".rstrip())
                 print("      Check:  docker compose ps celery_worker")
                 print("              docker compose logs --tail 100 celery_worker")
-                print("      Re-run './setup.sh -v <your train> --with-nfv-jobs' once it is healthy.")
+                print("      Re-run './setup.sh --with-nfv-jobs' once it is healthy.")
                 sys.exit(1)
             if not waiting:
                 print(f"    waiting for a Celery worker (up to {WORKER_WAIT} s) — "

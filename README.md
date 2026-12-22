@@ -85,9 +85,7 @@ by `--with-nfv-jobs` or a manual sync — the pinned service must be pulled to
 a version the jobs accept: the jobs' version handshake (`GET /info`
 `version` against the jobs' minimum) refuses an older service before any
 BMC or node is touched. Move the pin with
-`./setup.sh -v <your train> --answer-service-version vX.Y.Z` (pass `-v` on
-an existing install — `setup.sh` re-pins `NAUTOBOT_VERSION` to its default
-on every run; editing `.env` by hand avoids that), then
+`./setup.sh --answer-service-version vX.Y.Z`, then
 `docker compose pull answer-service && docker compose up -d`. What any
 deployment of the install loop must provide, and how this stack satisfies
 each item, is the Proxmox repo's `docs/platform-contract.md`.
@@ -359,14 +357,28 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Upgrade Nautobot (patch release)
 
-For patch upgrades within the same major version (e.g. 3.0.8 → 3.0.10):
+`./setup.sh --upgrade` moves a running stack to the latest patch release of its train (e.g. 3.3.0 → 3.3.1) in place, keeping all data. Review the [release notes](https://docs.nautobot.com/projects/core/en/stable/release-notes/) first.
 
 ```bash
-# Re-run setup with the new version, then rebuild and restart in one shot.
-./setup.sh -v 3.0 --build --start --wait
+./setup.sh --upgrade --dry-run    # show the plan; changes nothing
+./setup.sh --upgrade              # latest patch of the train in .env
+./setup.sh --upgrade=3.3.1        # a specific patch release
 ```
 
-Review the [release notes](https://docs.nautobot.com/projects/core/en/stable/release-notes/) before upgrading.
+What it does, in order:
+
+1. Checks that the stack is running, reads the running version, and looks up the target on Docker Hub. It refuses a different minor or major version (use `-v`, see the next section), a downgrade, and an SSO setup the target can't run. Every refusal leaves the stack and `.env` untouched.
+2. Runs `./backup.sh` (database and media). If the backup fails, the upgrade stops there.
+3. Tags the running Nautobot images `pre-upgrade-<old version>`, for rollback.
+4. Pulls the PostgreSQL 17.x and Valkey 8.x patch images, and rebuilds Nautobot and the other locally built images (TACACS+, firmware download) on fresh base images. Apps in `requirements-*.x.txt` move to the newest release their pins allow. If the build fails, `.env` is put back and the old stack keeps running.
+5. Stops the Celery workers and starts Nautobot alone, so the database migrations run once with no old worker running; waits until Nautobot is healthy.
+6. Starts the rest of the stack, checks that the new version is running, and prints the backup files and the rollback commands.
+
+It does not touch GitLab (it has its own required upgrade path and isn't in `backup.sh`), the answer service (pinned by `ANSWER_SERVICE_VERSION`), or the firmware Filebrowser. `.env` keeps its pin style: a train such as `3.3-py3.12` stays a train, an exact tag such as `3.3.0-py3.12` becomes the new exact tag.
+
+**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh --db-file … --media-file …` with the pre-upgrade backup; `docker compose up -d`. Restore while the new containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
+
+Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v`, `--upgrade` or SSO is in play — so a floating train such as `3.3` stays on whatever patch was first pulled until you upgrade.
 
 ### Upgrade Nautobot (major version, e.g. 2.x → 3.x)
 
@@ -905,7 +917,7 @@ Nautobot supports one SAML identity provider at a time.
 ./setup.sh -v 3.3 --build --start --wait
 ```
 
-`--with-sso` only writes `NAUTOBOT_SSO_BACKEND` to `.env`; the setting then stays on for later runs. `--start` refuses to run while a required value is empty. Every `setup.sh` run re-pins `NAUTOBOT_VERSION`, so keep passing a supported `-v` (the default, 3.3, is supported). `--without-sso` switches SSO off and keeps the `AAD_*` values. The local login form stays available either way, so the `admin` account `setup.sh` created remains a break-glass login.
+`--with-sso` only writes `NAUTOBOT_SSO_BACKEND` to `.env`; the setting then stays on for later runs. `--start` refuses to run while a required value is empty. Later runs keep the version in `.env` unless you pass `-v`; `-v` to an unsupported train is refused while SSO is on. `--without-sso` switches SSO off and keeps the `AAD_*` values. The local login form stays available either way, so the `admin` account `setup.sh` created remains a break-glass login.
 
 To apply a change to an `AAD_*` value on a running stack, run `docker compose up -d`. After changing the version, rebuild as well (`--build`, which pulls a fresh base image while SSO is on).
 
@@ -1002,13 +1014,13 @@ If the files are missing on a supported version, the process is genuinely stuck 
 
 The repo sync and the bootstrap run are Celery tasks, and Nautobot answers `503 Service Unavailable` ("No celery workers running") to every request that would queue one while no worker is registered. `--wait` only waits for the web container, and a `--build --start` run usually recreates the worker too, which then needs another 30-60 s to register. The bring-up therefore retries the 503 for up to 5 minutes; this refusal means no worker registered in that time.
 
-**Fix:** `docker compose ps celery_worker` should show `healthy`. If it doesn't, `docker compose logs --tail 100 celery_worker` shows why (see [`celery_worker` or `celery_beat` reports unhealthy](#celery_worker-or-celery_beat-reports-unhealthy)). Once it is healthy, re-run only the bring-up, without `--build`/`--start` so nothing is recreated: `./setup.sh -v <your train> --with-nfv-jobs`.
+**Fix:** `docker compose ps celery_worker` should show `healthy`. If it doesn't, `docker compose logs --tail 100 celery_worker` shows why (see [`celery_worker` or `celery_beat` reports unhealthy](#celery_worker-or-celery_beat-reports-unhealthy)). Once it is healthy, re-run only the bring-up, without `--build`/`--start` so nothing is recreated: `./setup.sh --with-nfv-jobs`.
 
 ### `--with-nfv-jobs` stops with "REFUSED (Nautobot API error)" or "REFUSED (Nautobot API unreachable)"
 
 A Nautobot API call in the bring-up failed. The message names the call, the HTTP status and Nautobot's reason. Common causes: `401`/`403` means `NAUTOBOT_SUPERUSER_API_TOKEN` in `.env` doesn't match a token in Nautobot (see ["I lost the admin password / API token"](#i-lost-the-admin-password--api-token)); `400` on `POST /extras/git-repositories/` means a repository with that name already exists under a different URL (rename it, or set `NFV_JOBS_REPO_URL` to match it); "unreachable" means nothing answered on `https://localhost` — check `docker compose ps nautobot`.
 
-**Fix:** correct the cause, then re-run `./setup.sh -v <your train> --with-nfv-jobs` (it is idempotent).
+**Fix:** correct the cause, then re-run `./setup.sh --with-nfv-jobs` (it is idempotent).
 
 ### `./load-test-data.sh` fails with unique-constraint errors
 
