@@ -31,10 +31,7 @@ nautobot-golden-config>=2.4.0,<3.0.0
 nautobot-ssot>=3.0.0,<4.0.0
 
 # --- Device Lifecycle Management ---
-# 3.x is the current line for Nautobot 2.4 (needs 2.4.20+).  Moving from
-# 2.x runs its database migrations: back up first (./setup.sh --upgrade
-# does), and check the app's release notes.
-nautobot-device-lifecycle-mgmt>=3.0.0,<4.0.0
+nautobot-device-lifecycle-mgmt>=2.0.0,<3.0.0
 
 # --- BGP Models ---
 nautobot-bgp-models>=2.0.0,<3.0.0

@@ -11,7 +11,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
-| **GitLab CE** | `gitlab/gitlab-ce:19.7.0-ce.0` (`GITLAB_VERSION`) | Git repository server for config backups (opt-in) |
+| **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (new installs: `19.7.0-ce.0`) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
 | **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
@@ -183,7 +183,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `NAPALM_USERNAME` / `NAPALM_PASSWORD` / `NAPALM_TIMEOUT` | Device credentials for Apps that use NAPALM (Golden Config, Device Onboarding, etc.) |
 | `NAUTOBOT_REDIS_PASSWORD` | Valkey password, required by the server when set. `setup.sh` generates one (and adds it to an older `.env` on a re-run) |
 | `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`). At the cap only cache entries are evicted, never Celery's job queues |
-| `NAUTOBOT_METRICS_AUTHENTICATED` | `/metrics` needs a login or API token (default `True`); set `False` for an unauthenticated Prometheus scraper |
+| `NAUTOBOT_METRICS_AUTHENTICATED` | `/metrics` needs a login or API token (`setup.sh` writes `True`; unset means open); set `False` for an unauthenticated Prometheus scraper |
 | `NAUTOBOT_HSTS_SECONDS` | HTTP Strict Transport Security max-age (default `0` = off). Enable only with a certificate browsers trust |
 
 ### Environment tier guard
@@ -374,15 +374,23 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Updating this repository on an existing install
 
-After pulling a newer version of this repository, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. `setup.sh` adds new settings to `.env` and prints a line for each. These change behaviour on existing installs:
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) is safe: an `.env` from before a setting existed keeps the old behaviour. To get the new, safer settings, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>` (kept only if something changed). At the end it lists what changed for this install, with any warnings.
+
+What `setup.sh` changes on an existing install:
 
 - **Valkey password.** `NAUTOBOT_REDIS_PASSWORD` is generated if empty (bundled Valkey only). Apply it with a full `docker compose up -d`: `up -d <service>` restarts Valkey with the password while the other containers keep the old, empty one.
-- **GitLab is pinned.** Compose used to run `gitlab/gitlab-ce:latest`; it now runs `GITLAB_VERSION`. `setup.sh` writes the version you run now, so nothing changes until you raise it — one step at a time along GitLab's upgrade path. If it can't read the version it warns: set `GITLAB_VERSION` yourself before `up -d`.
-- **`/metrics` needs authentication.** Give Prometheus an API token (`Authorization: Token <key>`), or set `NAUTOBOT_METRICS_AUTHENTICATED=False`.
+- **GitLab is pinned.** Without `GITLAB_VERSION`, Compose runs `gitlab/gitlab-ce:latest` as before. `setup.sh` pins the version you run now, so a pull never moves your GitLab data; raise it one step at a time along GitLab's upgrade path. If it can't read the version it warns and leaves `latest`.
+- **`/metrics` needs authentication** (`NAUTOBOT_METRICS_AUTHENTICATED=True`). Give Prometheus an API token (`Authorization: Token <key>`), or set it to `False`.
 - **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
+
+Also new in this version, whether or not you re-run `setup.sh`:
+
+- **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
+- **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
+- **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
 - **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
-- **TACACS+** no longer serves the catch-all client unless `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it), and won't start with an empty `TACACS_DEFAULT_KEY`.
-- **Device Lifecycle Management** moves to 3.x on Nautobot 2.4: the rebuild runs its database migrations, so back up first.
+- **Helper images** are now `alpine:3.24`. On a host without registry access, load it first (or set `HELPER_IMAGE`).
+- **Local edits** to tracked files (`nautobot_config.py`, the requirements files) can conflict on `git pull`. Keep such changes in `.env` or `docker-compose.override.yml` where possible.
 
 ### Upgrade Nautobot (patch release)
 
@@ -716,7 +724,7 @@ All tunables live in `.env` (documented in `env.example`). Defaults are chosen t
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `FIRMWARE_BIND_ADDRESS` | `0.0.0.0` | Host interface the device download ports bind to. Set to a management-interface IP to expose only there. |
-| `FIRMWARE_ADMIN_BIND_ADDRESS` | `127.0.0.1` | Host interface for the Filebrowser management UI (plain HTTP). Localhost by default; use an SSH tunnel, or set an interface IP. |
+| `FIRMWARE_ADMIN_BIND_ADDRESS` | `127.0.0.1` | Host interface for the Filebrowser management UI (plain HTTP). `setup.sh` writes localhost; use an SSH tunnel, or set an interface IP. Unset (an older `.env`) falls back to `FIRMWARE_BIND_ADDRESS`. |
 | `FIRMWARE_FILEBROWSER_PORT` | `8088` | Host port for the authenticated management UI. |
 | `FIRMWARE_HTTPS_PORT` | `9443` | Host port for the device HTTPS download endpoint (opt-in — needs a device-trusted cert). |
 | `FIRMWARE_HTTP_PORT` | `80` | Host port for the device HTTP download endpoint (the default transfer path). Protocol-default 80 because some URL consumers cannot specify a port; freed by making the Nautobot UI HTTPS-only. Conflicts with the prod Caddy overlay — move it or pin `FIRMWARE_BIND_ADDRESS` when combining the two. |

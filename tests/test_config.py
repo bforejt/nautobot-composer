@@ -87,15 +87,18 @@ class LoggingTest(unittest.TestCase):
 
 
 class SecurityDefaultsTest(unittest.TestCase):
-    def test_secure_cookies_and_metrics(self):
+    def test_secure_cookies(self):
         config = load_config()
         self.assertTrue(config.SESSION_COOKIE_SECURE)
         self.assertTrue(config.CSRF_COOKIE_SECURE)
-        self.assertTrue(config.METRICS_AUTHENTICATED)
         self.assertEqual(config.SECURE_HSTS_SECONDS, 0)
 
-    def test_metrics_can_be_opened(self):
-        self.assertFalse(load_config({"NAUTOBOT_METRICS_AUTHENTICATED": "False"}).METRICS_AUTHENTICATED)
+    def test_metrics_open_when_unset(self):
+        # An .env from before NAUTOBOT_METRICS_AUTHENTICATED keeps working scrapers.
+        self.assertFalse(load_config().METRICS_AUTHENTICATED)
+
+    def test_metrics_authenticated_as_setup_writes_it(self):
+        self.assertTrue(load_config({"NAUTOBOT_METRICS_AUTHENTICATED": "True"}).METRICS_AUTHENTICATED)
 
     def test_blank_integers_use_defaults(self):
         config = load_config({"NAUTOBOT_DB_CONN_MAX_AGE": "", "NAPALM_TIMEOUT": " "})

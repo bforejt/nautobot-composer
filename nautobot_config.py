@@ -96,10 +96,11 @@ DATABASES = {
 # Nautobot Application Settings
 # ---------------------------------------------------------------------------
 
-# Metrics endpoint (/metrics) for Prometheus scraping.  It requires a
-# login or API token unless NAUTOBOT_METRICS_AUTHENTICATED=False.
+# Metrics endpoint (/metrics) for Prometheus scraping.  setup.sh writes
+# NAUTOBOT_METRICS_AUTHENTICATED=True (a login or API token is needed);
+# unset — an .env from before it existed — keeps Nautobot's default, open.
 METRICS_ENABLED = is_truthy(os.getenv("NAUTOBOT_METRICS_ENABLED", "True"))
-METRICS_AUTHENTICATED = is_truthy(os.getenv("NAUTOBOT_METRICS_AUTHENTICATED", "True"))
+METRICS_AUTHENTICATED = is_truthy(os.getenv("NAUTOBOT_METRICS_AUTHENTICATED", "False"))
 
 # Maximum page size for REST API list endpoints: Nautobot's default (1000)
 # unless NAUTOBOT_MAX_PAGE_SIZE is set (read by core; 0 = unlimited).

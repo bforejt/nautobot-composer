@@ -261,10 +261,12 @@ services:
   # First boot takes several minutes while GitLab runs internal configuration.
   gitlab:
     <<: *default-logging
-    # Pinned: a floating 'latest' can jump GitLab minors (and required
-    # upgrade stops) on any pull.  Move one minor at a time, never backwards
-    # (GitLab can't downgrade), via GITLAB_VERSION in .env.
-    image: gitlab/gitlab-ce:${GITLAB_VERSION:-19.7.0-ce.0}
+    # Pin GITLAB_VERSION in .env (setup.sh writes it: the running version on
+    # an existing install, a tested release on a new one).  Unset keeps the
+    # old 'latest' so a pull never moves existing GitLab data to a new
+    # version.  Move one step at a time along GitLab's upgrade path, never
+    # backwards (GitLab can't downgrade).
+    image: gitlab/gitlab-ce:${GITLAB_VERSION:-latest}
     container_name: nautobot-gitlab
     profiles:
       - gitlab
@@ -354,12 +356,13 @@ services:
       - nautobot_firmware:/srv
       - nautobot_firmware_db:/database
     ports:
-      # Authenticated UI over plain HTTP, so localhost only by default (use
-      # an SSH tunnel: ssh -L 8088:localhost:8088 <host>).  Set
-      # FIRMWARE_ADMIN_BIND_ADDRESS to a management-interface IP (or
-      # 0.0.0.0) to reach it directly — the password then crosses that
-      # network unencrypted.
-      - "${FIRMWARE_ADMIN_BIND_ADDRESS:-127.0.0.1}:${FIRMWARE_FILEBROWSER_PORT:-8088}:80"
+      # Authenticated UI over plain HTTP: setup.sh writes
+      # FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 (use an SSH tunnel: ssh -L
+      # 8088:localhost:8088 <host>), or set a management-interface IP to
+      # reach it directly — the password then crosses that network
+      # unencrypted.  Unset (an .env from before it existed) keeps the old
+      # behaviour: the device-facing FIRMWARE_BIND_ADDRESS.
+      - "${FIRMWARE_ADMIN_BIND_ADDRESS:-${FIRMWARE_BIND_ADDRESS:-0.0.0.0}}:${FIRMWARE_FILEBROWSER_PORT:-8088}:80"
     healthcheck:
       test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/health"]
       interval: 30s

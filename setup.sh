@@ -1544,6 +1544,16 @@ if [[ ( -s "$CERT_FILE" && ! -s "$CERT_KEY" ) || ( -s "$CERT_KEY" && ! -s "$CERT
     exit 1
 fi
 
+# A re-run migrates an existing .env in place: keep a copy first (mode 600,
+# it holds secrets).  The end of the run removes it if nothing changed; a
+# failed run leaves it for comparison.
+ENV_BACKUP=""
+MIGRATION_NOTES=()   # one line per behaviour change or warning, summarised at the end
+if [[ -f "$ENV_FILE" && "$DRY_RUN" != true ]]; then
+    ENV_BACKUP="${ENV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    ( umask 077 && cp "$ENV_FILE" "$ENV_BACKUP" )
+fi
+
 # ---------------------------------------------------------------------------
 # Preflight checks
 # ---------------------------------------------------------------------------
@@ -2095,6 +2105,11 @@ if [[ -f "$ENV_FILE" && -z "$(env_value NAUTOBOT_REDIS_PASSWORD)" \
         printf '\nNAUTOBOT_REDIS_PASSWORD=%s\n' "$(generate_alphanum 32)" >> "$ENV_FILE"
     fi
     echo "  .env: NAUTOBOT_REDIS_PASSWORD generated (Valkey now requires it)"
+    if [[ "$DO_START" == true ]]; then
+        MIGRATION_NOTES+=("Valkey now requires a password (NAUTOBOT_REDIS_PASSWORD); this run's full start applies it.")
+    else
+        MIGRATION_NOTES+=("Valkey now requires a password (NAUTOBOT_REDIS_PASSWORD).  Apply it with a full 'docker compose up -d', never 'up -d <service>'.")
+    fi
     if [[ "$DO_START" != true ]] && docker inspect nautobot-redis &>/dev/null; then
         echo "        The stack is running: apply it with a full 'docker compose up -d'"
         echo "        (all services).  'up -d <service>' would restart Valkey with the"
@@ -2110,6 +2125,7 @@ if [[ -f "$ENV_FILE" ]] && grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE" \
     echo "  .env: FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 added: the firmware admin UI (port"
     echo "        $(env_value FIRMWARE_FILEBROWSER_PORT)) now listens on this host only.  Use an SSH tunnel"
     echo "        (ssh -L 8088:localhost:8088 <host>), or set a management IP there."
+    MIGRATION_NOTES+=("Firmware admin UI now listens on this host only (FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1); use an SSH tunnel.")
 fi
 
 # Older .env files have no NAUTOBOT_METRICS_AUTHENTICATED; /metrics now
@@ -2118,6 +2134,7 @@ if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_METRICS_AUTHENTICATED=' "$ENV_F
     printf '\n# /metrics needs a login or API token; False = open to anyone who can reach it.\nNAUTOBOT_METRICS_AUTHENTICATED=True\n' >> "$ENV_FILE"
     echo "  .env: NAUTOBOT_METRICS_AUTHENTICATED=True added: Prometheus scrapers of /metrics"
     echo "        now need an API token (Authorization: Token <key>), or set it to False."
+    MIGRATION_NOTES+=("/metrics now needs an API token (NAUTOBOT_METRICS_AUTHENTICATED=True); update Prometheus or set it to False.")
 fi
 
 # Backward-compat: older .env files predate the optional TACACS+ add-on, and a
@@ -2408,32 +2425,45 @@ EOF
 fi
 echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the stack: up -d, reboot, systemd)"
 
-# GitLab: compose pins GITLAB_VERSION (default 19.7.0-ce.0), where it used
-# to run 'latest'.  GitLab can't skip required upgrade stops or go back, so
-# an existing install must keep the version it runs now: pin that in .env.
+# GitLab: compose runs GITLAB_VERSION, or 'latest' when unset (as it always
+# did).  GitLab can't skip required upgrade stops or go back, so pin the
+# version an existing install runs now; a new install gets the tested one.
+GITLAB_VERSION_NEW="19.7.0-ce.0"
 if [[ ",${NEW_PROFILES}," == *,gitlab,* && -z "$(env_value GITLAB_VERSION)" ]]; then
-    GL_IMAGE="$(docker inspect -f '{{.Image}}' nautobot-gitlab 2>/dev/null || true)"
-    if [[ -z "$GL_IMAGE" ]] && docker image inspect gitlab/gitlab-ce:latest &>/dev/null; then
-        GL_IMAGE="gitlab/gitlab-ce:latest"
-    fi
-    GL_VER=""
-    if [[ -n "$GL_IMAGE" ]]; then
-        GL_VER="$(docker run --rm --network none --entrypoint cat "$GL_IMAGE" \
-            /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '[:space:]')" || GL_VER=""
-    fi
-    if [[ "$GL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        if grep -qE '^GITLAB_VERSION=' "$ENV_FILE"; then
-            set_env_var GITLAB_VERSION "${GL_VER}-ce.0"
-        else
-            printf '\nGITLAB_VERSION=%s\n' "${GL_VER}-ce.0" >> "$ENV_FILE"
+    GL_PIN=""
+    if ! docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
+        GL_PIN="$GITLAB_VERSION_NEW"
+        echo "  .env: GITLAB_VERSION=${GL_PIN} (new GitLab install)"
+    else
+        # Existing data: read the version from the container that runs on
+        # it, else from the local 'latest' image it was started from.
+        GL_IMAGE="$(docker inspect -f '{{.Image}}' nautobot-gitlab 2>/dev/null || true)"
+        if [[ -z "$GL_IMAGE" ]] && docker image inspect gitlab/gitlab-ce:latest &>/dev/null; then
+            GL_IMAGE="gitlab/gitlab-ce:latest"
         fi
-        echo "  .env: GITLAB_VERSION=${GL_VER}-ce.0 (the version installed here).  Upgrade GitLab"
-        echo "        by raising it one step at a time along GitLab's upgrade path."
-    elif docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
-        echo "  WARNING: GitLab data exists (${GITLAB_DATA_VOLUME}) but its version could not be read."
-        echo "           Set GITLAB_VERSION in .env to the version that created it (e.g. 18.10.3-ce.0)"
-        echo "           before 'docker compose up -d': otherwise 19.7.0-ce.0 is pulled, and"
-        echo "           GitLab can't skip required upgrade stops."
+        GL_VER=""
+        if [[ -n "$GL_IMAGE" ]]; then
+            GL_VER="$(docker run --rm --network none --entrypoint cat "$GL_IMAGE" \
+                /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '[:space:]')" || GL_VER=""
+        fi
+        if [[ "$GL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            GL_PIN="${GL_VER}-ce.0"
+            echo "  .env: GITLAB_VERSION=${GL_PIN} (the version installed here).  Upgrade GitLab"
+            echo "        by raising it one step at a time along GitLab's upgrade path."
+            MIGRATION_NOTES+=("GitLab pinned to the version it runs now (GITLAB_VERSION=${GL_PIN}).")
+        else
+            echo "  WARNING: GitLab data exists (${GITLAB_DATA_VOLUME}) but its version could not be read."
+            echo "           It keeps running 'latest', as before.  Set GITLAB_VERSION in .env to the"
+            echo "           version that created it (e.g. 18.10.3-ce.0) to stop it moving on a pull."
+            MIGRATION_NOTES+=("WARNING: GitLab is not pinned (version unreadable); set GITLAB_VERSION in .env.")
+        fi
+    fi
+    if [[ -n "$GL_PIN" ]]; then
+        if grep -qE '^GITLAB_VERSION=' "$ENV_FILE"; then
+            set_env_var GITLAB_VERSION "$GL_PIN"
+        else
+            printf '\nGITLAB_VERSION=%s\n' "$GL_PIN" >> "$ENV_FILE"
+        fi
     fi
 fi
 
@@ -2570,6 +2600,17 @@ mkdir -p "${SECRETS_HOST_DIR}/nodes"
 # emergency device access is wanted everywhere.  The recursive chown below
 # then gives the file the same 640/stack-GID ownership as the rest of secrets.
 if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
+    # The TACACS+ image used to bind to ldap:// in cleartext when validation
+    # was off; the current upstream always runs StartTLS there.  Say so before
+    # a rebuild turns a DC without TLS into failed device logins.
+    TAC_URLS_LC="$(env_value TACACS_AD_URLS | tr '[:upper:]' '[:lower:]')"
+    TAC_VERIFY_LC="$(env_value TACACS_AD_TLS_VERIFY | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    if [[ "$TAC_VERIFY_LC" == false && " ${TAC_URLS_LC} " == *" ldap://"* ]]; then
+        echo "  WARNING: TACACS_AD_URLS uses ldap://.  The TACACS+ image now always runs StartTLS"
+        echo "           there (no cleartext LDAP): a domain controller without TLS will refuse"
+        echo "           every device login after the next build.  Enable LDAPS/StartTLS on the DC."
+        MIGRATION_NOTES+=("WARNING: TACACS+ now needs TLS on the domain controller for ldap:// (StartTLS).")
+    fi
     # The username has no '$', so it is safe in .env (Compose reads it there).
     if ! grep -qE '^TACACS_BREAKGLASS_USER=' "$ENV_FILE"; then
         printf '\nTACACS_BREAKGLASS_USER=breakglass\n' >> "$ENV_FILE"
@@ -2810,6 +2851,16 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
         [[ -d "$f" ]] && { rmdir "$f" 2>/dev/null || true; }
         [[ -e "$f" ]] || (umask 077; : > "$f")
     done
+    # Older layouts mounted all of ./secrets, so the keys file could be any
+    # path under /secrets.  Only /secrets/root_ssh_keys is mounted now, and
+    # the answer service skips an unreadable file without an error.
+    ASVC_KEYS_PATH="$(env_value ANSWER_ROOT_SSH_KEYS_FILE)"
+    if [[ -n "$ASVC_KEYS_PATH" && "$ASVC_KEYS_PATH" != /secrets/root_ssh_keys ]]; then
+        echo "    WARNING: ANSWER_ROOT_SSH_KEYS_FILE=${ASVC_KEYS_PATH} is not mounted any more, so new"
+        echo "             nodes would get no root SSH keys.  Move the file to secrets/root_ssh_keys"
+        echo "             and set ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys."
+        MIGRATION_NOTES+=("WARNING: ANSWER_ROOT_SSH_KEYS_FILE must be /secrets/root_ssh_keys (file: secrets/root_ssh_keys).")
+    fi
 
     # Ownership: a non-root answer-service container in the stack GID can read
     # the key/hash (640) while the host user keeps edit access — like ./secrets.
@@ -3472,6 +3523,26 @@ print("      add-secret.sh) and create your Devices per the repo's getting-start
 NFVPY
     fi
 fi
+# ---------------------------------------------------------------------------
+# What this run changed for an existing install
+# ---------------------------------------------------------------------------
+
+if [[ -n "$ENV_BACKUP" ]]; then
+    if cmp -s "$ENV_FILE" "$ENV_BACKUP"; then
+        rm -f "$ENV_BACKUP"
+    else
+        echo ""
+        echo ".env was changed; the previous copy is ${ENV_BACKUP#"${SCRIPT_DIR}/"}"
+    fi
+fi
+if (( ${#MIGRATION_NOTES[@]} > 0 )); then
+    echo ""
+    echo "Changes for this install (README: Updating this repository on an existing install):"
+    for note in "${MIGRATION_NOTES[@]}"; do
+        echo "  - ${note}"
+    done
+fi
+
 # ---------------------------------------------------------------------------
 # Final next-steps message
 # ---------------------------------------------------------------------------
