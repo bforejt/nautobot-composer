@@ -800,7 +800,7 @@ cert_to_pem() {
 # $1 -> $2 (unencrypted PEM key).  0 ok, 2 passphrase-protected, 3 not a
 # key (a certificate or a certificate request), 1 unreadable.
 key_to_pem() {
-    if grep -qE -- '^(-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED)' "$1" 2>/dev/null; then
+    if LC_ALL=C grep -qE -- "^(${UTF8_BOM})?(-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED)" "$1" 2>/dev/null; then
         return 2
     fi
     if grep -q -- 'PRIVATE KEY-----' "$1" 2>/dev/null; then
@@ -863,7 +863,7 @@ cert_check_image() {
 # uWSGI uses — which also enforces its security level (e.g. it rejects RSA
 # keys under 2048 bits, and the 2.4 image SHA-1 signatures) where the
 # host's openssl may not.  0 loads, 1 rejected (reason printed), 2 no image
-# here to test with.
+# here to test with, 4 could not test (Docker error; NOTE printed).
 cert_load_check() {
     local img out
     img="$(cert_check_image)"
@@ -873,15 +873,25 @@ cert_load_check() {
 import ssl, sys
 try:
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("/c/crt", "/c/key")
-except Exception as e:
-    print(e)
+except ssl.SSLError as e:
+    print("TLS-REJECTED:", e)
     sys.exit(1)' 2>&1)"; then
         echo "  OK    Nautobot's TLS library loads the pair"
         return 0
     fi
+    if [[ "$out" != *TLS-REJECTED:* ]]; then
+        echo "  NOTE  could not test the pair with Nautobot's TLS library (Docker said:"
+        echo "          $(printf '%s' "$out" | tail -1))"
+        return 4
+    fi
+    out="${out#*TLS-REJECTED: }"
     echo "  FAIL  Nautobot's TLS library (what uWSGI uses) rejects the pair:"
     echo "          ${out}"
     case "$out" in
+        *"PEM lib"*|*"no start line"*)
+            echo "        The files are not in the plain PEM layout uWSGI reads (e.g. binary DER,"
+            echo "        or two certificates run together).  './setup.sh --cert' with no files"
+            echo "        rewrites them." ;;
         *KEY_TOO_SMALL*|*"key too small"*)
             echo "        The key is too short: RSA needs at least 2048 bits.  Create a new key"
             echo "        and request (CSR) and have the certificate re-issued." ;;
@@ -976,8 +986,15 @@ cert_check() {
 
     # Validity dates
     if ! openssl x509 -in "$work/c$leaf.pem" -noout -checkend 0 >/dev/null 2>&1; then
-        echo "  FAIL  the certificate expired: $(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
-        return 1
+        f="$(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
+        if [[ -n "$ro" || "${CERT_ALLOW_EXPIRED:-}" == true ]]; then
+            # uWSGI still starts with it; browsers reject it.
+            echo "  WARN  the certificate expired: ${f}.  Nautobot starts, but browsers"
+            echo "        and API clients reject it: install a renewed one."
+        else
+            echo "  FAIL  the certificate expired: ${f}.  Get it renewed by your CA."
+            return 1
+        fi
     elif ! openssl x509 -in "$work/c$leaf.pem" -noout -checkend 2592000 >/dev/null 2>&1; then
         echo "  WARN  the certificate expires within 30 days: $(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
     else
@@ -1109,15 +1126,18 @@ if [[ "$CERT_MODE" == true ]]; then
     umask 077
     CERT_STAGE="$(mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX")"
     trap 'rm -rf "$CERT_STAGE"' EXIT
+    # Going back to the replaced pair is allowed even if it has expired.
+    CERT_ALLOW_EXPIRED=false
+    [[ "$CERT_SRC" -ef "${CERT_FILE}.previous" ]] && CERT_ALLOW_EXPIRED=true
     if ! cert_check "$CERT_SRC" "$CERT_KEY_SRC" "$CERT_CHAIN_SRC" "$CERT_STAGE"; then
         echo "" >&2
-        echo "ERROR: this pair cannot be served; nothing was changed." >&2
+        echo "ERROR: the pair was not installed (see FAIL above); nothing was changed." >&2
         exit 1
     fi
     cert_load_check "$CERT_STAGE/nautobot.crt" "$CERT_STAGE/nautobot.key" && rc=0 || rc=$?
     if [[ "$rc" == 1 ]]; then
         echo "" >&2
-        echo "ERROR: this pair cannot be served; nothing was changed." >&2
+        echo "ERROR: the pair was not installed (see FAIL above); nothing was changed." >&2
         exit 1
     elif [[ "$rc" == 2 ]]; then
         echo "  NOTE  no Nautobot image here yet to test the pair with; it is loaded when"
@@ -1187,6 +1207,14 @@ if [[ "$CERT_MODE" == true ]]; then
     # recreate nautobot alone.  No rebuild: nothing about certificates is in
     # the image.
     if [[ "$CERT_LIVE" == false ]]; then
+        if [[ "$(docker inspect --format '{{.State.Running}}' nautobot 2>/dev/null || true)" == true ]]; then
+            echo "" >&2
+            echo "WARNING: the files are installed, but the running 'nautobot' container is not" >&2
+            echo "         part of this compose project (or 'docker compose ps' failed), so it was" >&2
+            echo "         not restarted and still serves the old certificate.  Recreate it the" >&2
+            echo "         way it was started, e.g.: docker compose up -d --force-recreate --no-deps nautobot" >&2
+            exit 1
+        fi
         echo ""
         echo "Done.  The stack is not running; Nautobot serves the certificate when it starts."
         exit 0
@@ -2497,12 +2525,21 @@ if [[ -s "$CERT_FILE" && -s "$CERT_KEY" ]]; then
     # loads, so a pair that only works after --cert rewrites it is flagged.
     if ! [[ "$(cert_subject "$CERT_FILE")" =~ CN\ ?=\ ?localhost$ \
             && "$(cert_subject "$CERT_FILE")" == "$(cert_issuer "$CERT_FILE")" ]]; then
-        CERT_STAGE="$(umask 077; mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX" 2>/dev/null || mktemp -d)"
+        # The stage holds an unprotected copy of the key: private, and
+        # removed even on Ctrl-C.
+        CERT_UMASK="$(umask)"
+        umask 077
+        CERT_STAGE="$(mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX" 2>/dev/null || mktemp -d)"
+        trap 'rm -rf "$CERT_STAGE"; exit 130' INT TERM
+        CERT_FIX="./setup.sh --cert CERT KEY"
         CERT_REPORT="$(cert_check "$CERT_FILE" "$CERT_KEY" "" "$CERT_STAGE" ro 2>&1)" && rc=0 || rc=$?
         if [[ "$rc" == 0 ]]; then
+            # The files passed the checks: if uWSGI still can't load them,
+            # rewriting them is the fix.
+            CERT_FIX="./setup.sh --cert   (no files: rewrites the pair in certs/)"
             CERT_REPORT="${CERT_REPORT}
 $(cert_load_check "$CERT_FILE" "$CERT_KEY" 2>&1)" && rc=0 || rc=$?
-            [[ "$rc" == 2 ]] && rc=0
+            [[ "$rc" == 2 || "$rc" == 4 ]] && rc=0
             if [[ "$rc" == 0 ]] && ! { cmp -s "$CERT_STAGE/nautobot.crt" "$CERT_FILE" \
                     && LC_ALL=C head -1 "$CERT_KEY" | grep -qE '^-----BEGIN [A-Z ]*PRIVATE KEY-----$' \
                     && ! LC_ALL=C grep -q "$(printf '\r')" "$CERT_KEY"; }; then
@@ -2511,10 +2548,12 @@ $(cert_load_check "$CERT_FILE" "$CERT_KEY" 2>&1)" && rc=0 || rc=$?
             fi
         fi
         rm -rf "$CERT_STAGE"
+        trap - INT TERM
+        umask "$CERT_UMASK"
         printf '%s\n' "$CERT_REPORT" | sed 's/^/  /'
         if [[ "$rc" != 0 ]]; then
             echo "  WARNING: uWSGI cannot serve this pair, so the web UI will not start." >&2
-            echo "           Fix it with: ./setup.sh --cert CERT KEY" >&2
+            echo "           Fix it with: ${CERT_FIX}" >&2
         fi
     fi
 elif [[ -s "$CERT_FILE" || -s "$CERT_KEY" ]]; then
