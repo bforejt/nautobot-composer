@@ -421,10 +421,14 @@ compose_dir() {
 }
 
 # Print "<class>|<name>|<project>|<service>|<checkout folder>" for a container;
-# class is ours, foreign (another live checkout), phantom or plain (not Compose).
+# class is ours, foreign (another live checkout), phantom, plain (not Compose)
+# or unknown (could not be inspected — treated like foreign).
 container_class() {
     local info name proj svc wd cls
-    info="$(docker inspect "$1" --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || echo "$1|||")"
+    if ! info="$(docker inspect "$1" --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null)"; then
+        printf 'unknown|%s|||\n' "$1"
+        return 0
+    fi
     IFS='|' read -r name proj svc wd <<< "$info"
     name="${name#/}"
     [[ "$proj" == "<no value>" ]] && proj=""
@@ -448,7 +452,11 @@ volume_verdict() {
     local vol="$1" kind="$2" owner cid cls cname cwd has_ours=false
     VERDICT=remove
     REASON=""
-    owner="$(docker volume inspect -f '{{index .Labels "com.nautobot-composer.project"}}' "$vol" 2>/dev/null || true)"
+    if ! owner="$(docker volume inspect -f '{{index .Labels "com.nautobot-composer.project"}}' "$vol" 2>/dev/null)"; then
+        VERDICT=foreign
+        REASON="its label could not be read"
+        return 0
+    fi
     [[ "$owner" == "<no value>" ]] && owner=""
     if [[ -n "$owner" && "$owner" != "$PROJECT_NAME" ]]; then
         VERDICT=foreign
@@ -461,6 +469,10 @@ volume_verdict() {
         if [[ "$cls" == foreign ]]; then
             VERDICT=foreign
             REASON="used by container ${cname} of the checkout at ${cwd}"
+            return 0
+        elif [[ "$cls" == unknown ]]; then
+            VERDICT=foreign
+            REASON="used by container ${cname}, which could not be inspected"
             return 0
         fi
         [[ "$cls" == ours ]] && has_ours=true
@@ -513,6 +525,8 @@ for vol in "${CANDIDATE_VOLUMES[@]}"; do
         REFUSE_NOTES+=( "${vol} — ${REASON}" )
         if [[ "$REASON" == labelled* ]]; then
             REFUSE_HINTS+=( "If ${vol} really is this checkout's (its folder was renamed, or COMPOSE_PROJECT_NAME changed), remove it yourself: docker volume rm ${vol}" )
+        elif [[ "$REASON" == unlabelled* ]]; then
+            REFUSE_HINTS+=( "If ${vol} really is this checkout's (its .env was deleted), restore .env from a backup, or remove it yourself: docker volume rm ${vol}" )
         fi
     else
         SKIP_NOTES+=( "${vol} — skipped (${REASON})" )
@@ -532,7 +546,7 @@ if [[ "$KEEP_GITLAB" != true ]]; then
             GL_TAKE+=( "$vol" )
         else
             GITLAB_FOREIGN=true
-            SKIP_NOTES+=( "${vol} — skipped (${REASON})" )
+            SKIP_NOTES+=( "${vol} — skipped (${REASON}; if it is this checkout's: docker volume rm ${vol})" )
         fi
     done
     if [[ "$GITLAB_FOREIGN" == true ]]; then
@@ -885,8 +899,10 @@ echo "[3/4] Removing .env file..."
 SETUP_PROFILE_ARGS=()
 if [[ ",${PREV_PROFILES}," == *,gitlab,* ]]; then
     if [[ "$GITLAB_FOREIGN" == true ]]; then
-        # setup.sh would start GitLab on the volumes another checkout owns.
-        echo "  Note: GitLab volumes belong to another checkout, so --rebuild leaves the"
+        # setup.sh would start GitLab on the volumes another checkout owns;
+        # --without-gitlab also takes it out of a kept .env (--keep-env).
+        SETUP_PROFILE_ARGS+=( --without-gitlab )
+        echo "  Note: GitLab volumes belong to another checkout, so --rebuild turns the"
         echo "        gitlab add-on off.  Enable it later with: ./setup.sh --with-gitlab"
     else
         SETUP_PROFILE_ARGS+=( --with-gitlab )

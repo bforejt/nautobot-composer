@@ -330,7 +330,7 @@ What the scripts check and guarantee:
 - a container that uses it belongs to another checkout folder that still exists (Compose records each container's folder); or
 - for a core volume without a label (created before labels): this checkout has no `.env` and no container using it, i.e. there is no sign it was ever installed here.
 
-Any such core volume, or another live checkout with the same project name, makes `reset.sh` **refuse with nothing changed**: it lists each volume and the reason, and `--force` does not get past it. Add-on and GitLab volumes are skipped instead, with the reason shown; the three GitLab volumes are removed or kept together, and `--rebuild` then leaves GitLab off. Containers left over from a deleted clone (their folder is gone) are still removed, after asking.
+Any such core volume, or another live checkout with the same project name, makes `reset.sh` **refuse with nothing changed**: it lists each volume and the reason, and `--force` does not get past it. Add-on and GitLab volumes are skipped instead, with the reason shown; the three GitLab volumes are removed or kept together, and `--rebuild` then leaves GitLab off. Containers left over from a deleted clone (their folder is gone) are still removed, after asking. One case has no signal: if the owning stack has been taken down (`docker compose down`), its volumes predate labels, and this checkout has a `.env`, they look like this checkout's. Run `./reset.sh --dry-run` first when another checkout shares the host.
 
 - **GitLab volumes** without a label are removed only when `gitlab` is in this checkout's `COMPOSE_PROFILES`.
 - **Kept add-ons keep what they mount**: under `--keep-answer-service` the firmware volume stays too, because the answer service mounts it.
