@@ -83,6 +83,15 @@ services:
     # listens on 8080 internally (healthcheck below, prod Caddy overlay).
     ports:
       - "443:8443"
+    # uWSGI's request-header buffer.  The image default (4096 bytes) is too
+    # small for the Entra ID SSO return trip: the long authorization code in
+    # the callback URL plus cookies goes over it, uWSGI logs "invalid request
+    # block size" and drops the connection (ERR_EMPTY_RESPONSE in the
+    # browser).  The image's entrypoint writes this into uwsgi.ini; the cost
+    # is this many bytes per worker.  Override in .env if ever needed
+    # (uWSGI's maximum is 65535).
+    environment:
+      NAUTOBOT_UWSGI_BUFFER_SIZE: ${NAUTOBOT_UWSGI_BUFFER_SIZE:-32768}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health/"]
       interval: 30s

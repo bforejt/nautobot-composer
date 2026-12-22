@@ -380,7 +380,7 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Updating this repository on an existing install
 
-Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the web, database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
 
 To get the new, safer settings, run `./setup.sh --build --start --wait`. No other flags are needed: the choices earlier runs made (version, add-ons, SSO and so on) are stored in `.env` and read from there. Or run a plain `./setup.sh` to review `.env` first, then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
 
@@ -396,6 +396,7 @@ Also new in this version, whether or not you re-run `setup.sh`:
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
+- **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
 - **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
 - **Helper images** are now `alpine:3.24`, used by the scripts (`HELPER_IMAGE` overrides it) and by the answer service's preflight container. On a host without registry access, load `alpine:3.24` first.
 - **Local edits** to tracked files (`nautobot_config.py`, the requirements files) can conflict on `git pull`. Keep such changes in `.env` or `docker-compose.override.yml` where possible.
@@ -1173,6 +1174,10 @@ docker compose logs tacacs | grep 'AD TLS check'
 - **Redirect URI mismatch** — the URI registered in Entra must equal `https://<the address in the browser>/complete/azuread-tenant-oauth2/` (OIDC) or `/complete/saml/` (SAML) exactly, trailing slash and port included.
 - **User not assigned to the application** — expected with *Assignment required? = Yes* for users without a role assignment. Assign them a role.
 - **Invalid client secret** — the secret expired, or the secret's ID was pasted instead of its Value.
+
+### SSO: the browser shows an empty response on the way back from Entra
+
+The browser reports `ERR_EMPTY_RESPONSE` (or "connection reset") on `/complete/…`, and `docker compose logs nautobot` shows `invalid request block size: … (max 4096)`. The callback URL carries a long authorization code, and with cookies it no longer fits in uWSGI's request-header buffer. `docker-compose.yml` sets the buffer to 32768 bytes (`NAUTOBOT_UWSGI_BUFFER_SIZE`); an install from before that change still has the image's 4096. Update the repository and run `docker compose up -d`. If the log reports a block size above 32768, set `NAUTOBOT_UWSGI_BUFFER_SIZE=65535` (uWSGI's maximum) in `.env` and run `docker compose up -d` again.
 
 ### SSO: login works but groups/flags don't change
 
