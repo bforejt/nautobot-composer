@@ -265,7 +265,7 @@ STOCK_LOGIN = pathlib.Path(nautobot.__file__).parent / "core" / "templates" / "l
 # and an SSO backend set (or none).  Prints one JSON line per template.
 RENDER = r"""
 import json, os, sys, tempfile
-backend, template_dir = sys.argv[1], sys.argv[2]
+backend, template_dir, errors = sys.argv[1], sys.argv[2], sys.argv[3:] == ["errors"]
 config = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
 config.write(f'''
 from nautobot.core.settings import *
@@ -289,15 +289,17 @@ for name in ("login.html", "admin/login.html"):
     request = RequestFactory().get("/login/?next=/dcim/devices/")
     request.user, request.session = AnonymousUser(), {}
     template = get_template(name)
-    html = template.render({"form": AuthenticationForm()}, request)
+    # data={} gives a bound form with required-field errors (a failed login).
+    form = AuthenticationForm(data={}) if errors else AuthenticationForm()
+    html = template.render({"form": form}, request)
     print(json.dumps({"name": name, "html": html}))
 """
 
 
-def render_login(backend):
+def render_login(backend, errors=False):
     """{template name: rendered HTML} for the login pages with this SSO backend ("" = off)."""
     result = subprocess.run(
-        [sys.executable, "-c", RENDER, backend, str(SSO_TEMPLATES)],
+        [sys.executable, "-c", RENDER, backend, str(SSO_TEMPLATES), *(["errors"] if errors else [])],
         capture_output=True,
         text=True,
     )
@@ -339,13 +341,34 @@ class LoginPageTest(unittest.TestCase):
                     self.assertIn("Continue with SSO", html)
                     self.assertIn('name="password"', html)
                     self.assertIn("/dcim/devices/", html)  # the next= target survives
+                    self.assertIn('id="composer-local-login"', html)
+                    # Hooks the script needs that only exist once rendered.
+                    self.assertIn('name="username"', html)
 
     def test_no_style_with_sso_off(self):
         for name, html in render_login("").items():
             with self.subTest(template=name):
                 self.assertNotIn("composer-sso-first", html)
                 self.assertNotIn("Continue with SSO", html)
+                self.assertNotIn("composer-local-login", html)
                 self.assertIn('name="password"', html)
+
+    def test_failed_login_keeps_the_form_visible(self):
+        # The script is the only thing that hides the local form; with form
+        # errors it is not rendered, so the form and its errors show.
+        backend = "social_core.backends.azuread_tenant.AzureADTenantOAuth2"
+        for name, html in render_login(backend, errors=True).items():
+            with self.subTest(template=name):
+                self.assertNotIn("composer-local-login", html)
+                self.assertIn('id="composer-sso-first"', html)
+                self.assertIn('name="password"', html)
+
+    def test_nothing_but_the_script_hides_the_form(self):
+        # Fail-open: the CSS never hides the form, so no JS means form visible.
+        source = (SSO_TEMPLATES / "login.html").read_text()
+        style = source.split("<style", 1)[1].split("</style>", 1)[0]
+        self.assertEqual(style.count("display: none"), 1)  # only the 3.3 hr/"Or" span
+        self.assertEqual(source.count('form.style.display = "none"'), 1)
 
     def test_stock_markup_still_matches_the_css(self):
         # Upgrade canary: the override hooks into these.  If one goes, the page
@@ -353,6 +376,8 @@ class LoginPageTest(unittest.TestCase):
         # update templates/sso/login.html for the new markup.
         stock = STOCK_LOGIN.read_text()
         self.assertIn("{% block extra_styles %}", stock)
+        base = (STOCK_LOGIN.parent / "base_django.html").read_text()
+        self.assertIn("{% block javascript %}", base)
         if nautobot.__version__.startswith("2."):
             hooks = ('class="col-sm-4 col-sm-offset-4"', '<div class="style-line">', 'class="btn btn-primary btn-block"')
         else:

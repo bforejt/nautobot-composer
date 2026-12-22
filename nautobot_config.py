@@ -243,8 +243,9 @@ if SSO_BACKEND:
     # (Nautobot's default is 2 weeks) unless NAUTOBOT_SESSION_COOKIE_AGE is set.
     SESSION_COOKIE_AGE = _env_int("NAUTOBOT_SESSION_COOKIE_AGE", 43200)
     # SSO-first login page: templates/sso/login.html (bind-mounted by
-    # docker-compose.yml) extends Nautobot's login.html and only moves the
-    # SSO button above the local form.  Used only if this container can read
+    # docker-compose.yml) extends Nautobot's login.html, moves the SSO button
+    # above the local form and collapses that form behind a "Sign in with a
+    # local account" button.  Used only if this container can read
     # it: Django looks up every page's template in this directory first, so
     # an unreadable mount would break every page, not just the login.
     # Otherwise Nautobot's own login page is used.  A new list, so Nautobot's

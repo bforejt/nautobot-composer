@@ -2,12 +2,14 @@
 {% comment %}
 SSO-first login page (nautobot-composer).  Used only with SSO on:
 nautobot_config.py adds this directory to the template search path inside its
-SSO block, and this file extends Nautobot's own login.html.  CSS only: the
-page's markup, forms and URLs stay Nautobot's.  It moves "Continue with SSO"
-above the username/password form, which stays for local (break-glass)
-accounts.  The selectors match Nautobot 3.3 or 2.4 markup; if an upgrade
-changes it they stop matching and the stock layout shows
-(tests/test_sso_config.py checks the markup they rely on).
+SSO block, and this file extends Nautobot's own login.html.  The page's
+markup, forms and URLs stay Nautobot's.  CSS moves "Continue with SSO" above
+the username/password form; a short script then hides that form behind a
+"Sign in with a local account" button (local accounts are for break-glass).
+Nothing here hides the form except that script, and only after it has found
+everything it needs, so without JavaScript, after a failed local login, or if
+an upgrade changes the markup, the form is simply shown.  The selectors match
+Nautobot 3.3 or 2.4 markup (tests/test_sso_config.py checks what they rely on).
 {% endcomment %}
 {% block extra_styles %}
     {{ block.super }}
@@ -18,7 +20,7 @@ changes it they stop matching and the stock layout shows
         .card-body > .position-relative:has(#nb-sso-login) { order: 1; }
         .card-body > .position-relative:has(#nb-sso-login) > :is(hr, span) { display: none; }
         .card-body:has(> .position-relative #nb-sso-login) > form {
-            order: 2; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--bs-border-color);
+            order: 3; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--bs-border-color);
         }
         .card-body:has(> .position-relative #nb-sso-login) > form::before {
             content: "Or sign in with a local account"; display: block; margin-bottom: 8px; color: var(--bs-secondary-color);
@@ -28,6 +30,37 @@ changes it they stop matching and the stock layout shows
         .col-sm-offset-4 > .style-line + a.btn-block { order: 1; }
         .col-sm-offset-4 > .style-line { order: 2; margin-top: 20px; }
         .col-sm-offset-4:has(> .style-line) > form { order: 3; }
+        /* The button the script below adds, directly above the local form */
+        #composer-local-toggle { order: 3; margin-top: 12px; }
     </style>
     {% endif %}
 {% endblock extra_styles %}
+{% block javascript %}
+    {{ block.super }}
+    {% if SSO_AUTH_ENABLED and not form.errors %}
+    <script id="composer-local-login">
+        /* Collapse the local form behind a button.  Every lookup happens before
+           any change, and hiding the form is the last step: if anything is
+           missing or throws, the page stays as rendered (form visible). */
+        (function () {
+            var sso = document.querySelector("#nb-sso-login, .col-sm-offset-4 > .style-line + a.btn-block");
+            var user = document.querySelector('form input[name="username"]');
+            var form = user && user.form;
+            if (!sso || !form || form.contains(sso) || !form.querySelector('input[name="password"]')) return;
+            var button = document.createElement("button");
+            button.type = "button";
+            button.id = "composer-local-toggle";
+            button.className = "btn btn-link btn-block w-100";
+            button.textContent = "Sign in with a local account";
+            button.addEventListener("click", function () {
+                form.style.display = "";
+                button.remove();
+                user.focus();
+            });
+            form.before(button);
+            if (!button.getClientRects().length) { button.remove(); return; }  /* not visible */
+            form.style.display = "none";
+        })();
+    </script>
+    {% endif %}
+{% endblock javascript %}

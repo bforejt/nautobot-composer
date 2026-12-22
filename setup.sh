@@ -797,6 +797,16 @@ check_bind_file_readable() {
         "$HELPER_IMAGE" sh -c 'cat /check >/dev/null' &>/dev/null
 }
 
+# The same for a file inside a bind-mounted directory ($1 = host directory,
+# $2 = path below it).  Mounted as the directory, the way compose mounts it,
+# so a directory the container user cannot enter is caught too (mounting
+# the file alone would skip that).
+check_bind_dir_file_readable() {
+    docker run --rm --user "${NAUTOBOT_UID}:${NAUTOBOT_GID}" \
+        -v "$1:/check:ro" \
+        "$HELPER_IMAGE" sh -c 'cat "/check/$1" >/dev/null' sh "$2" &>/dev/null
+}
+
 # Keep only the PEM certificate blocks of a stream (drops bag attributes,
 # text dumps, keys and CR characters).
 UTF8_BOM="$(printf '\357\273\277')"
@@ -3159,6 +3169,34 @@ else
         echo "  On SELinux-enforcing hosts you may also need:" >&2
         echo "    sudo chcon -t container_file_t '${CONFIG_HOST_FILE}'" >&2
         exit 1
+    fi
+fi
+
+# docker-compose.yml also bind-mounts ./templates (the SSO-first login page).
+# Not fatal if unreadable: nautobot_config.py then leaves it off the template
+# path and Nautobot shows its stock login page, with no error anywhere.  So
+# repair it the same way, and only warn if that fails.
+TEMPLATES_HOST_DIR="${SCRIPT_DIR}/templates"
+if [[ -d "$TEMPLATES_HOST_DIR" ]]; then
+    if check_bind_dir_file_readable "$TEMPLATES_HOST_DIR" sso/login.html; then
+        echo "  templates/ — readable by container user (UID ${NAUTOBOT_UID})"
+    else
+        echo "  templates/ — NOT readable by container user (UID ${NAUTOBOT_UID})"
+        echo "  Repairing: adding world-read (chmod -R o+rX) via helper container..."
+        docker run --rm -v "${TEMPLATES_HOST_DIR}:/check" "$HELPER_IMAGE" chmod -R o+rX /check || true
+        if check_bind_dir_file_readable "$TEMPLATES_HOST_DIR" sso/login.html; then
+            echo "  Repaired — templates/ is now readable."
+            # Read once at startup, and 'up -d' leaves an unchanged container
+            # running: say so again at the end, below any build output.
+            MIGRATION_NOTES+=("templates/ was not readable by Nautobot; now repaired.  With SSO on, apply it with 'docker compose restart nautobot'.")
+        else
+            echo "  WARNING: templates/sso/login.html is still not readable as UID ${NAUTOBOT_UID}." >&2
+            echo "           Nautobot still works; with SSO on it shows its stock login page" >&2
+            echo "           instead of the SSO-first one.  Fix manually:" >&2
+            echo "             sudo chmod -R o+rX '${TEMPLATES_HOST_DIR}'" >&2
+            echo "           On SELinux-enforcing hosts you may also need:" >&2
+            echo "             sudo chcon -Rt container_file_t '${TEMPLATES_HOST_DIR}'" >&2
+        fi
     fi
 fi
 

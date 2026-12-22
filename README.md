@@ -252,6 +252,7 @@ The file is also `COPY`ed into the image by the Dockerfile as a fallback, so rem
 |--------|--------|
 | `nautobot_config.py` | `docker compose restart` |
 | Files in `./jobs/` | `docker compose restart` |
+| `templates/sso/login.html` | `docker compose restart nautobot` |
 | Web TLS certificate | `./setup.sh --cert CERT KEY` (no rebuild) |
 | `.env` | `docker compose up -d` (recreates containers with new env) |
 | `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` | `docker compose build && docker compose up -d` |
@@ -1013,9 +1014,9 @@ Every role in the claim becomes a Nautobot **group** of the same name, created o
 
 ### Login page
 
-With SSO on, the login page shows **Continue with SSO** first, and the username/password form below it under "Or sign in with a local account" (on 2.4, below "Or"). Only the visual order changes: pressing Tab still reaches the username field first. The form stays for local accounts, such as the superuser `setup.sh` created, so you can still get in if Entra is unavailable. Turning SSO off restores Nautobot's stock login page.
+With SSO on, the login page shows **Continue with SSO** first, with a **Sign in with a local account** button below it. Clicking that shows the username/password form, with the cursor in the username field; after a failed local login the form is shown straight away. The form stays for local accounts, such as the superuser `setup.sh` created, so you can still get in if Entra is unavailable. Turning SSO off restores Nautobot's stock login page.
 
-This is a small CSS-only override, `templates/sso/login.html`, that builds on Nautobot's own login page. If a Nautobot upgrade changes that page, the override stops matching and the stock layout shows (the SSO button below the form); `tests/test_sso_config.py` flags this. The stock page also shows if the containers can't read `templates/sso/login.html` (e.g. a checkout made with a restrictive umask): `chmod -R o+rX templates`, then `docker compose restart nautobot`. To add a note for your users as well, set `NAUTOBOT_BANNER_LOGIN` in `.env` (Markdown, shown above the login form) or use **Admin → Configuration → Banners**.
+This is a small override, `templates/sso/login.html`, that builds on Nautobot's own login page: CSS moves the SSO button up, and a short script collapses the local form behind the button. Only that script hides the form, and only after it has found the parts of the page it needs, so with JavaScript off, or if a Nautobot upgrade changes the page, the form is simply shown (and if the CSS stops matching, the stock layout shows, with the SSO button below the form); `tests/test_sso_config.py` flags this. The stock page also shows if the containers can't read `templates/` (e.g. a checkout made with a restrictive umask). `setup.sh` checks this in step [7/7] and repairs it; by hand it is `chmod -R o+rX templates`, then `docker compose restart nautobot`. To add a note for your users as well, set `NAUTOBOT_BANNER_LOGIN` in `.env` (Markdown, shown above the login form) or use **Admin → Configuration → Banners**.
 
 ### Verify a login
 
