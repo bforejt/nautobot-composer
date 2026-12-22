@@ -53,7 +53,7 @@ To re-run setup after deleting `.env`: `rm .env && ./setup.sh`
 Nautobot will be available at:
 - **HTTPS (self-signed):** `https://localhost`
 
-The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 stays free for the [firmware server's](#firmware-server-optional) HTTP download endpoint, whose consumers can't always specify a port. The default certificate is self-signed (browser warning); drop in your own to remove it — see [Web TLS Certificate](#web-tls-certificate).
+The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 stays free for the [firmware server's](#firmware-server-optional) HTTP download endpoint, whose consumers can't always specify a port. The default certificate is self-signed (browser warning); install your own with `./setup.sh --cert CERT KEY` — see [Web TLS Certificate](#web-tls-certificate).
 
 ### NFV convenience flags (nautobot-proxmox integration)
 
@@ -246,6 +246,7 @@ The file is also `COPY`ed into the image by the Dockerfile as a fallback, so rem
 |--------|--------|
 | `nautobot_config.py` | `docker compose restart` |
 | Files in `./jobs/` | `docker compose restart` |
+| Web TLS certificate | `./setup.sh --cert CERT KEY` (no rebuild) |
 | `.env` | `docker compose up -d` (recreates containers with new env) |
 | `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` | `docker compose build && docker compose up -d` |
 
@@ -529,24 +530,43 @@ Central stores (AWS Secrets Manager/Parameter Store, HashiCorp Vault, Azure Key 
 
 ## Web TLS Certificate
 
-Nautobot's web UI is HTTPS-only (host `443` → container `8443`), served directly by uWSGI. Out of the box that's a **self-signed** certificate, so browsers show a warning. To use your own CA-issued certificate and remove the warning, drop two PEM files into `certs/`:
-
-| File | Purpose |
-|------|---------|
-| `certs/nautobot.crt` | Server certificate — **full chain** (leaf first, then intermediates) |
-| `certs/nautobot.key` | Private key — **unencrypted** (uWSGI can't prompt for a passphrase) |
+Nautobot's web UI is HTTPS-only (host `443` → container `8443`), served directly by uWSGI. Out of the box that's a **self-signed** certificate, so browsers show a warning. To use a certificate from your CA, give `setup.sh` the two files you received:
 
 ```bash
-cp your-fullchain.crt certs/nautobot.crt
-cp your-private.key  certs/nautobot.key
-docker compose restart nautobot     # uWSGI reads the cert at startup
+./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key
 ```
 
-That's the whole mechanism: `docker-compose.yml` bind-mounts those two files read-only over uWSGI's cert paths (`/opt/nautobot/nautobot.crt` and `.key`), so replacing them and restarting swaps the served certificate — no image rebuild, no extra proxy. The certificate's CN/SANs must cover the hostname you browse to, and that hostname must be listed in `NAUTOBOT_ALLOWED_HOSTS`.
+That one command checks the pair, installs it in `certs/`, restarts only the `nautobot` container, and waits until port 443 serves it. No rebuild is ever needed: nothing about the certificate is in the image.
 
-**How the files get there:** `setup.sh` generates a self-signed pair into `certs/` on first run if you haven't supplied one, so the mount source always exists and the stack serves HTTPS immediately (with the warning). It also sets ownership so the container (UID/GID 999) can read the key (`640`) while you can still edit it. The files are gitignored — only `certs/README.md` is tracked. `reset.sh` leaves `certs/` untouched (host files, like `./jobs` and `./secrets`).
+**What the two files are.** The `.crt` is your certificate: public, it names your server (`nautobot.example.com`) and carries the CA's signature. The `.key` is its private key: secret, created on your side together with the certificate request (CSR), and never sent to the CA. They only work as a pair; a key from a different request doesn't match. uWSGI needs the certificate as PEM text, followed by the CA's *intermediate* certificate(s), and the key as PEM without a passphrase. `--cert` takes care of that: it accepts PEM or DER, PKCS#7 bundles (`.p7b`), Windows line endings, RSA or EC keys in either PEM layout, and writes them out the way uWSGI wants.
 
-> **Existing install / upgrading:** because the cert is now a bind mount, `certs/nautobot.crt` and `.key` must exist before `docker compose up`. Run `./setup.sh` once (it's idempotent and generates the self-signed fallback), then start the stack.
+**What `--cert` checks**, before anything is replaced (a failed check changes nothing):
+
+| Check | If it fails |
+|---|---|
+| Both files readable; the `.crt` holds a certificate and the `.key` a private key | Stops, and says if the files look swapped, or if the "key" is a CSR |
+| Key not passphrase-protected | Stops, and prints the `openssl pkey` command that writes an unprotected copy |
+| Key matches the certificate | Stops (a key from another request) |
+| Certificate not expired | Stops; warns if it expires within 30 days |
+| Chain complete | Warns, and names the missing CA certificate and where to get it. Add it with `--cert-chain intermediate.crt` |
+| Names | Lists the names in the certificate, and warns for each `NAUTOBOT_ALLOWED_HOSTS` entry it doesn't cover |
+
+**The chain, in practice.** Many CAs deliver your certificate alone, plus a separate "intermediate" or "CA bundle" file. Browsers trust the CA's root, but need the intermediate from your server to connect the two, so a server that sends only its own certificate looks broken to some clients even if your own browser copes (browsers cache intermediates). If `--cert` warns about the chain, download the intermediate from your CA (the warning prints the URL the certificate itself points to, when it has one) and run:
+
+```bash
+./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key --cert-chain intermediate.crt
+```
+
+With an internal (enterprise) CA, clients trust your organization's root; the intermediate (often called the issuing CA) is still needed.
+
+**Other cases:**
+
+- `./setup.sh --cert` with no files re-checks and re-applies the pair already in `certs/`, e.g. after copying files there by hand.
+- The pair it replaces is kept as `certs/nautobot.crt.previous` / `.key.previous`. To go back: `./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous`.
+- A `.pfx` / `.p12` bundle holds both halves behind a password. Extract them first: `openssl pkcs12 -in bundle.pfx -clcerts -nokeys -out nautobot.crt` and `openssl pkcs12 -in bundle.pfx -nocerts -nodes -out nautobot.key`.
+- Every `./setup.sh` run re-checks a CA-issued pair in `certs/` (read-only) and warns if uWSGI couldn't serve it.
+
+**How the files are used:** `docker-compose.yml` bind-mounts `certs/nautobot.crt` and `certs/nautobot.key` read-only over uWSGI's certificate paths. uWSGI reads them once at startup, and exits if it can't use them (which takes the web UI down too). That's why `--cert` checks first and then recreates the container. The container runs as UID/GID 999, so `setup.sh` sets the key to mode `640`, group 999. That's what a file copied in with `mv`, `scp` or `rsync` usually lacks, and why copying files by hand used to need a `./setup.sh` run *and* a restart. `setup.sh` generates a self-signed pair on first run (never over half a pair you supplied), so the mount source always exists. The files are gitignored; only `certs/README.md` is tracked. `reset.sh` leaves `certs/` untouched.
 
 For fully automated CA issuance (Let's Encrypt) instead of dropping files in by hand, the [production overlay](#production-considerations) runs Caddy in front of Nautobot — see `docker-compose.override.prod.yml.example`.
 
