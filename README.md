@@ -11,7 +11,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
-| **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (new installs: `19.7.0-ce.0`) | Git repository server for config backups (opt-in) |
+| **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (`setup.sh` pins `19.7.0-ce.0` on a new GitLab, the running version on an existing one) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
 | **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
@@ -374,7 +374,9 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Updating this repository on an existing install
 
-Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) is safe: an `.env` from before a setting existed keeps the old behaviour. To get the new, safer settings, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>` (kept only if something changed). At the end it lists what changed for this install, with any warnings.
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
+
+To get the new, safer settings, run `./setup.sh` (with your usual flags) and then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
 
 What `setup.sh` changes on an existing install:
 
@@ -389,7 +391,7 @@ Also new in this version, whether or not you re-run `setup.sh`:
 - **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
 - **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
-- **Helper images** are now `alpine:3.24`. On a host without registry access, load it first (or set `HELPER_IMAGE`).
+- **Helper images** are now `alpine:3.24`, used by the scripts (`HELPER_IMAGE` overrides it) and by the answer service's preflight container. On a host without registry access, load `alpine:3.24` first.
 - **Local edits** to tracked files (`nautobot_config.py`, the requirements files) can conflict on `git pull`. Keep such changes in `.env` or `docker-compose.override.yml` where possible.
 
 ### Upgrade Nautobot (patch release)

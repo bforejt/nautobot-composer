@@ -1544,15 +1544,8 @@ if [[ ( -s "$CERT_FILE" && ! -s "$CERT_KEY" ) || ( -s "$CERT_KEY" && ! -s "$CERT
     exit 1
 fi
 
-# A re-run migrates an existing .env in place: keep a copy first (mode 600,
-# it holds secrets).  The end of the run removes it if nothing changed; a
-# failed run leaves it for comparison.
-ENV_BACKUP=""
+ENV_BACKUP=""        # copy of .env taken before [3/7], the first step that writes it
 MIGRATION_NOTES=()   # one line per behaviour change or warning, summarised at the end
-if [[ -f "$ENV_FILE" && "$DRY_RUN" != true ]]; then
-    ENV_BACKUP="${ENV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
-    ( umask 077 && cp "$ENV_FILE" "$ENV_BACKUP" )
-fi
 
 # ---------------------------------------------------------------------------
 # Preflight checks
@@ -1787,6 +1780,14 @@ fi
 
 echo ""
 echo "[3/7] Environment file..."
+
+# A re-run migrates an existing .env in place: keep a copy first (mode 600,
+# it holds secrets).  The end of the run removes it if nothing changed; a
+# run that fails part way leaves it for comparison.
+if [[ -f "$ENV_FILE" ]]; then
+    ENV_BACKUP="${ENV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    ( umask 077 && cp "$ENV_FILE" "$ENV_BACKUP" )
+fi
 
 if [[ -f "$ENV_FILE" ]]; then
     echo "  .env already exists — skipping generation."
@@ -2430,8 +2431,20 @@ echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the s
 # version an existing install runs now; a new install gets the tested one.
 GITLAB_VERSION_NEW="19.7.0-ce.0"
 if [[ ",${NEW_PROFILES}," == *,gitlab,* && -z "$(env_value GITLAB_VERSION)" ]]; then
+    # New install = no GitLab container and no data in its volume ([5/7]
+    # creates the volume empty on every run, gitlab profile or not).  If
+    # the volume can't be read, assume data: that only leaves 'latest'.
     GL_PIN=""
-    if ! docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
+    GL_HAS_DATA=true
+    if ! docker inspect nautobot-gitlab &>/dev/null; then
+        if ! docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
+            GL_HAS_DATA=false
+        elif GL_LS="$(docker run --rm --network none -v "${GITLAB_DATA_VOLUME}:/d:ro" \
+                "$HELPER_IMAGE" sh -c 'ls -A /d | head -n 1' 2>/dev/null)" && [[ -z "$GL_LS" ]]; then
+            GL_HAS_DATA=false
+        fi
+    fi
+    if [[ "$GL_HAS_DATA" != true ]]; then
         GL_PIN="$GITLAB_VERSION_NEW"
         echo "  .env: GITLAB_VERSION=${GL_PIN} (new GitLab install)"
     else
