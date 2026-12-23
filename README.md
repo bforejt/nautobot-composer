@@ -1,21 +1,30 @@
 # Nautobot Docker Compose — Network Source of Truth
 
-Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0, 3.1, and 2.x via the `setup.sh -v` flag.
+Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0 through 3.3 and 2.4 via the `setup.sh -v` flag (default: 3.3).
+
+> [!IMPORTANT]
+> **`main` has changed significantly since version 1.0.** We tried to keep it backwards compatible with existing installs, but that is **not guaranteed**.
+>
+> - **To keep using the same code, switch to 1.0** (tag `v1.0.0`) instead of pulling `main`: `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
+> - **`main` always has the latest state.** Before pulling it, take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab environment first. See [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
+> - If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+>
+> Even with those precautions, this software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
 
 ## Stack Components
 
 | Component | Image | Purpose |
 |-----------|-------|---------|
-| **Nautobot** | Custom (based on `networktocode/nautobot:3.1-py3.12`) | Web UI, REST/GraphQL API, application server |
+| **Nautobot** | Custom (based on `networktocode/nautobot:3.3-py3.12`) | Web UI, REST/GraphQL API, application server |
 | **Celery Worker** | Same custom image | Background task execution (jobs, webhooks, Git sync) |
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
-| **GitLab CE** | `gitlab/gitlab-ce:latest` | Git repository server for config backups (opt-in) |
+| **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (`setup.sh` pins `19.7.0-ce.0` on a new GitLab, the running version on an existing one) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
 | **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
-| **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/MarcJHuber/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
+| **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/tacplus-ng/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
 
 ## Prerequisites
 
@@ -53,7 +62,7 @@ To re-run setup after deleting `.env`: `rm .env && ./setup.sh`
 Nautobot will be available at:
 - **HTTPS (self-signed):** `https://localhost`
 
-The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 stays free for the [firmware server's](#firmware-server-optional) HTTP download endpoint, whose consumers can't always specify a port. The default certificate is self-signed (browser warning); drop in your own to remove it — see [Web TLS Certificate](#web-tls-certificate).
+The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 stays free for the [firmware server's](#firmware-server-optional) HTTP download endpoint, whose consumers can't always specify a port. The default certificate is self-signed (browser warning); install your own with `./setup.sh --cert CERT KEY` — see [Web TLS Certificate](#web-tls-certificate).
 
 ### NFV convenience flags (nautobot-proxmox integration)
 
@@ -85,9 +94,7 @@ by `--with-nfv-jobs` or a manual sync — the pinned service must be pulled to
 a version the jobs accept: the jobs' version handshake (`GET /info`
 `version` against the jobs' minimum) refuses an older service before any
 BMC or node is touched. Move the pin with
-`./setup.sh -v <your train> --answer-service-version vX.Y.Z` (pass `-v` on
-an existing install — `setup.sh` re-pins `NAUTOBOT_VERSION` to its default
-on every run; editing `.env` by hand avoids that), then
+`./setup.sh --answer-service-version vX.Y.Z`, then
 `docker compose pull answer-service && docker compose up -d`. What any
 deployment of the install loop must provide, and how this stack satisfies
 each item, is the Proxmox repo's `docs/platform-contract.md`.
@@ -111,6 +118,7 @@ nautobot-composer/
 ├── requirements-3.x.txt      # App pins for Nautobot 3.x
 ├── requirements-2.x.txt      # App pins for Nautobot 2.x
 ├── nautobot_config.py        # Nautobot application configuration
+├── templates/sso/login.html  # SSO-first login page (used only with SSO on; bind-mounted)
 ├── setup.sh                  # Initialization (secrets, volumes, version, optional --build/--start/--wait)
 ├── reset.sh                  # Full destructive reset (containers, volumes, .env, images; --keep-* to exclude, --dry-run to preview)
 ├── backup.sh                 # Back up database and/or media files
@@ -177,13 +185,16 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 |----------|---------|
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
-| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.1-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
+| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
-| `NAUTOBOT_ALLOWED_HOSTS` | Comma-separated hostnames/IPs allowed to reach Nautobot |
+| `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `NAUTOBOT_SUPERUSER_*` | Initial admin account credentials |
 | `NAPALM_USERNAME` / `NAPALM_PASSWORD` / `NAPALM_TIMEOUT` | Device credentials for Apps that use NAPALM (Golden Config, Device Onboarding, etc.) |
-| `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`) |
+| `NAUTOBOT_REDIS_PASSWORD` | Valkey password, required by the server when set. `setup.sh` generates one (and adds it to an older `.env` on a re-run) |
+| `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`). At the cap only cache entries are evicted, never Celery's job queues |
+| `NAUTOBOT_METRICS_AUTHENTICATED` | `/metrics` needs a login or API token (`setup.sh` writes `True`; unset means open); set `False` for an unauthenticated Prometheus scraper |
+| `NAUTOBOT_HSTS_SECONDS` | HTTP Strict Transport Security max-age (default `0` = off). Enable only with a certificate browsers trust |
 
 ### Environment tier guard
 
@@ -194,6 +205,8 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `lab` (default) | Throwaway data — synthetic devices, demo content, exploration. | Scripts run with their normal "type 'reset' / 'load' / y" prompts. `--force` skips the prompt. |
 | `staging` | Pre-production with data you'd be unhappy to lose. | `reset.sh` and `load-test-data.sh` **refuse** without `--allow-production-destroy`. Even with that flag, you must type `staging` to confirm. `restore.sh` requires you to type `staging` (no override flag — you already specified the backup file). |
 | `production` | Real data. Same gating as `staging`, but the env name to type is `production`. | Same as staging. |
+
+If `.env` exists but can't be read, `reset.sh` and `restore.sh` refuse to run rather than assume `lab`.
 
 Set this in `.env` once your deployment moves beyond lab use:
 
@@ -248,6 +261,8 @@ The file is also `COPY`ed into the image by the Dockerfile as a fallback, so rem
 |--------|--------|
 | `nautobot_config.py` | `docker compose restart` |
 | Files in `./jobs/` | `docker compose restart` |
+| `templates/sso/login.html` | `docker compose restart nautobot` |
+| Web TLS certificate | `./setup.sh --cert CERT KEY` (no rebuild) |
 | `.env` | `docker compose up -d` (recreates containers with new env) |
 | `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` | `docker compose build && docker compose up -d` |
 
@@ -271,14 +286,9 @@ curl -fsS -H "Authorization: Token ${TOKEN}" \
      -d '{"query": "{ devices { id name status { name } } }"}'
 ```
 
-**Cross-origin consumers** (e.g. an O11y dashboard or sister project running on a different host or port) need explicit allowlisting. Uncomment and set in `nautobot_config.py`:
+**Cross-origin consumers** (e.g. an O11y dashboard or sister project running on a different host or port) need explicit allowlisting. Session and CSRF cookies are always marked secure (the stack is HTTPS-only). Trusted CSRF origins go in `.env` as `NAUTOBOT_CSRF_TRUSTED_ORIGINS=https://nautobot.example.com`; CORS goes in `nautobot_config.py`:
 
 ```python
-# CSRF + cookie security when behind a TLS-terminating proxy
-CSRF_TRUSTED_ORIGINS = ["https://nautobot.example.com"]
-SESSION_COOKIE_SECURE = True
-CSRF_COOKIE_SECURE = True
-
 # CORS allowlist for browser-based API consumers on a different origin
 # (requires django-cors-headers, which Nautobot ships).  Production:
 # enumerate origins explicitly rather than using CORS_ORIGIN_ALLOW_ALL.
@@ -313,6 +323,28 @@ Use `backup.sh` and `restore.sh` to manage database and media backups. Files are
 ```
 
 Run `./backup.sh --help` or `./restore.sh --help` for all options.
+
+What the scripts check and guarantee:
+
+- **Backups are private.** Files are mode `600` and the default `./backups/` directory `700` (a directory you name with `-d` keeps its own mode). Each file is written as `<name>.partial` and renamed only when complete, so an interrupted backup never leaves a file that looks good.
+- **A restore checks the backup before it asks you anything.** The database dump must pass `gzip -t` and end with pg_dump's completion line; the media archive must list cleanly. A truncated file is refused with nothing touched.
+- **Versions.** A backup from a *newer* Nautobot than the one running is refused (its migrations don't exist here); override with `--force-version`. A different train, or a newer PostgreSQL major in the dump, warns.
+- **Pairing.** `-t all` restores the media archive with the same timestamp as the database dump; if there is none it warns and uses the newest media archive.
+- **The database is loaded beside the live one, then swapped in.** The dump goes into `<db>_restore` and stops at the first error; a failed load drops that copy and restarts Nautobot on the untouched original. On success the original is renamed `<db>_pre_restore_<timestamp>` and **kept** — the script prints the `DROP DATABASE` command to run once you've checked the restore. So a restore needs free disk for two copies of the database.
+- **Media** is extracted to a temporary folder in the volume and swapped in only after a complete extract.
+
+### Reset
+
+`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
+
+- its label names another project (`setup.sh` labels the volumes it creates);
+- a container that uses it belongs to another checkout folder that still exists (Compose records each container's folder); or
+- for a core volume without a label (created before labels): this checkout has no `.env` and no container using it, i.e. there is no sign it was ever installed here.
+
+Any such core volume, or another live checkout with the same project name, makes `reset.sh` **refuse with nothing changed**: it lists each volume and the reason, and `--force` does not get past it. Add-on and GitLab volumes are skipped instead, with the reason shown; the three GitLab volumes are removed or kept together, and `--rebuild` then leaves GitLab off. Containers left over from a deleted clone (their folder is gone) are still removed, after asking. One case has no signal: if the owning stack has been taken down (`docker compose down`), its volumes predate labels, and this checkout has a `.env`, they look like this checkout's. Run `./reset.sh --dry-run` first when another checkout shares the host.
+
+- **GitLab volumes** without a label are removed only when `gitlab` is in this checkout's `COMPOSE_PROFILES`.
+- **Kept add-ons keep what they mount**: under `--keep-answer-service` the firmware volume stays too, because the answer service mounts it.
 
 ### Load Test Data
 
@@ -357,16 +389,57 @@ docker compose logs -f
 
 Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-logging` in `docker-compose.yml`).
 
+### Updating this repository on an existing install
+
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the web, database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
+
+To get the new, safer settings, run `./setup.sh --build --start --wait`. No other flags are needed: the choices earlier runs made (version, add-ons, SSO and so on) are stored in `.env` and read from there. Or run a plain `./setup.sh` to review `.env` first, then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
+
+What `setup.sh` changes on an existing install:
+
+- **Valkey password.** `NAUTOBOT_REDIS_PASSWORD` is generated if empty (bundled Valkey only). Apply it with a full `docker compose up -d`: `up -d <service>` restarts Valkey with the password while the other containers keep the old, empty one.
+- **GitLab is pinned.** Without `GITLAB_VERSION`, Compose runs `gitlab/gitlab-ce:latest` as before. `setup.sh` pins the version you run now, so a pull never moves your GitLab data; raise it one step at a time along GitLab's upgrade path. If it can't read the version it warns and leaves `latest`.
+- **`/metrics` needs authentication** (`NAUTOBOT_METRICS_AUTHENTICATED=True`). Give Prometheus an API token (`Authorization: Token <key>`), or set it to `False`.
+- **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
+
+Also new in this version, whether or not you re-run `setup.sh`:
+
+- **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
+- **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
+- **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
+- **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
+- **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
+- **Helper images** are now `alpine:3.24`, used by the scripts (`HELPER_IMAGE` overrides it) and by the answer service's preflight container. On a host without registry access, load `alpine:3.24` first.
+- **Local edits** to tracked files (`nautobot_config.py`, the requirements files) can conflict on `git pull`. Keep such changes in `.env` or `docker-compose.override.yml` where possible.
+
 ### Upgrade Nautobot (patch release)
 
-For patch upgrades within the same major version (e.g. 3.0.8 → 3.0.10):
+`./setup.sh --upgrade` moves a running stack to the latest patch release of its train (e.g. 3.3.0 → 3.3.1) in place, keeping all data. Review the [release notes](https://docs.nautobot.com/projects/core/en/stable/release-notes/) first.
 
 ```bash
-# Re-run setup with the new version, then rebuild and restart in one shot.
-./setup.sh -v 3.0 --build --start --wait
+./setup.sh --upgrade --dry-run    # show the plan; changes nothing
+./setup.sh --upgrade              # latest patch of the train in .env
+./setup.sh --upgrade=3.3.1        # a specific patch release
 ```
 
-Review the [release notes](https://docs.nautobot.com/projects/core/en/stable/release-notes/) before upgrading.
+What it does, in order:
+
+1. Checks that Nautobot, both Celery workers and the database are running, reads the running version, and looks up the target on Docker Hub. It refuses a different minor or major version (use `-v`, see the next section), a downgrade, an SSO setup the target can't run, and a pending PostgreSQL major-version change. Every refusal leaves the stack and `.env` untouched.
+2. Tags the running Nautobot images `pre-upgrade-<old version>`, for rollback.
+3. Pulls the PostgreSQL 17.x and Valkey 8.x patch images and rebuilds Nautobot and the other locally built images (TACACS+, firmware download) on fresh base images, then checks that the new image carries the target release. The stack keeps serving meanwhile. Apps in `requirements-*.x.txt` are reinstalled, at the newest release their pins allow, when the Nautobot base image changed.
+4. Stops Nautobot and the Celery workers (a job still running after 10 seconds is stopped), then runs `./backup.sh` (database and media). Backing up the quiet database means nothing written before the cutover is missing from the backup.
+5. Starts Nautobot alone, so the database migrations run once with no old worker running, and waits until it is healthy.
+6. Starts the rest of the stack, checks that the new version is running, and prints the backup files and the rollback commands.
+
+If anything fails before step 5 (a build error, a failed backup, Ctrl-C), the run is undone: the image tags and `.env` go back to the old version and the old containers are started again. The PostgreSQL and Valkey patch images already pulled are used the next time those containers are recreated; that is safe within a major version. If it fails during or after step 5, it prints how to finish (`docker compose logs -f nautobot`; once healthy, `docker compose up -d`) and how to roll back.
+
+It does not touch GitLab (it has its own required upgrade path and isn't in `backup.sh`), the answer service (pinned by `ANSWER_SERVICE_VERSION`), or the firmware Filebrowser. The TACACS+ and firmware download images are rebuilt on their pinned base images but get no rollback tag. `.env` keeps its pin style: a train such as `3.3-py3.12` stays a train, an exact tag such as `3.3.0-py3.12` becomes the new exact tag.
+
+**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh --db-file … --media-file …` with the pre-upgrade backup; `docker compose up -d`. Restore while the Nautobot containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
+
+Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v` names a different train, or SSO is on and the cached image is older than SSO needs. So a floating train such as `3.3` stays on whatever patch was first pulled until you run `--upgrade`.
+
+`setup.sh` runs Compose with the same files a plain `docker compose` here uses, so a `docker-compose.override.yml` (such as the production Caddy overlay) applies to `--start` and `--upgrade` too.
 
 ### Upgrade Nautobot (major version, e.g. 2.x → 3.x)
 
@@ -380,7 +453,7 @@ Major version upgrades require new App versions. Each upgrade is unique and shou
 3. **Review `nautobot_config.py`** — update the `PLUGINS` and `PLUGINS_CONFIG` entries for any Apps that changed their module names or configuration format between major versions. (`requirements-2.x.txt` and `requirements-3.x.txt` already pin the right App versions for each line; setup.sh switches the symlink automatically.)
 4. **Run setup with the new version, build, start, wait:**
    ```bash
-   ./setup.sh -v 3.1 --build --start --wait
+   ./setup.sh -v 3.3 --build --start --wait
    ```
    The `--wait` step blocks until the migration sequence finishes — useful here because major-version migrations are the slowest.
 
@@ -513,24 +586,44 @@ Central stores (AWS Secrets Manager/Parameter Store, HashiCorp Vault, Azure Key 
 
 ## Web TLS Certificate
 
-Nautobot's web UI is HTTPS-only (host `443` → container `8443`), served directly by uWSGI. Out of the box that's a **self-signed** certificate, so browsers show a warning. To use your own CA-issued certificate and remove the warning, drop two PEM files into `certs/`:
-
-| File | Purpose |
-|------|---------|
-| `certs/nautobot.crt` | Server certificate — **full chain** (leaf first, then intermediates) |
-| `certs/nautobot.key` | Private key — **unencrypted** (uWSGI can't prompt for a passphrase) |
+Nautobot's web UI is HTTPS-only (host `443` → container `8443`), served directly by uWSGI. Out of the box that's a **self-signed** certificate, so browsers show a warning. To use a certificate from your CA, give `setup.sh` the two files you received:
 
 ```bash
-cp your-fullchain.crt certs/nautobot.crt
-cp your-private.key  certs/nautobot.key
-docker compose restart nautobot     # uWSGI reads the cert at startup
+./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key
 ```
 
-That's the whole mechanism: `docker-compose.yml` bind-mounts those two files read-only over uWSGI's cert paths (`/opt/nautobot/nautobot.crt` and `.key`), so replacing them and restarting swaps the served certificate — no image rebuild, no extra proxy. The certificate's CN/SANs must cover the hostname you browse to, and that hostname must be listed in `NAUTOBOT_ALLOWED_HOSTS`.
+That one command checks the pair, installs it in `certs/`, recreates only the `nautobot` container, and waits until port 443 serves it. No rebuild is ever needed: nothing about the certificate is in the image. (Recreating also applies any `.env` change you made since the last start; if a rebuilt Nautobot image is waiting to be deployed, `--cert` refuses and asks you to deploy it first.)
 
-**How the files get there:** `setup.sh` generates a self-signed pair into `certs/` on first run if you haven't supplied one, so the mount source always exists and the stack serves HTTPS immediately (with the warning). It also sets ownership so the container (UID/GID 999) can read the key (`640`) while you can still edit it. The files are gitignored — only `certs/README.md` is tracked. `reset.sh` leaves `certs/` untouched (host files, like `./jobs` and `./secrets`).
+**What the two files are.** The `.crt` is your certificate: public, it names your server (`nautobot.example.com`) and carries the CA's signature. The `.key` is its private key: secret, created on your side together with the certificate request (CSR), and never sent to the CA. They only work as a pair; a key from a different request doesn't match. uWSGI needs the certificate as PEM text, followed by the CA's *intermediate* certificate(s), and the key as PEM without a passphrase. `--cert` takes care of that: it accepts PEM or DER, PKCS#7 bundles (`.p7b`), Windows line endings, RSA or EC keys in either PEM layout, and writes them out the way uWSGI wants.
 
-> **Existing install / upgrading:** because the cert is now a bind mount, `certs/nautobot.crt` and `.key` must exist before `docker compose up`. Run `./setup.sh` once (it's idempotent and generates the self-signed fallback), then start the stack.
+**What `--cert` checks**, before anything is replaced (a failed check changes nothing):
+
+| Check | If it fails |
+|---|---|
+| Both files readable; the `.crt` holds a certificate and the `.key` a private key | Stops, and says if the files look swapped, or if the "key" is a CSR |
+| Key not passphrase-protected | Stops, and prints the `openssl pkey` command that writes an unprotected copy |
+| Key matches the certificate | Stops (a key from another request) |
+| Certificate not expired | Stops; warns if it expires within 30 days |
+| Nautobot's own TLS library loads the pair (run in the Nautobot image) | Stops. Catches what the host's `openssl` allows but uWSGI refuses, such as an RSA key under 2048 bits, or a SHA-1 signature on the 2.4 image |
+| Chain complete | Warns, and names the missing CA certificate and where to get it. Add it with `--cert-chain intermediate.crt` |
+| Names | Lists the names in the certificate, and warns for each `NAUTOBOT_ALLOWED_HOSTS` entry it doesn't cover |
+
+**The chain, in practice.** Many CAs deliver your certificate alone, plus a separate "intermediate" or "CA bundle" file. Browsers trust the CA's root, but need the intermediate from your server to connect the two, so a server that sends only its own certificate looks broken to some clients even if your own browser copes (browsers cache intermediates). If `--cert` warns about the chain, download the intermediate from your CA (the warning prints the URL the certificate itself points to, when it has one) and run:
+
+```bash
+./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key --cert-chain intermediate.crt
+```
+
+With an internal (enterprise) CA, clients trust your organization's root; the intermediate (often called the issuing CA) is still needed.
+
+**Other cases:**
+
+- `./setup.sh --cert` with no files re-checks and re-applies the pair already in `certs/`, e.g. after copying files there by hand.
+- The pair it replaces is kept as `certs/nautobot.crt.previous` / `.key.previous` (one generation; re-running with the same certificate, e.g. to add `--cert-chain`, keeps the older pair). To go back: `./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous` (allowed even if that one has expired).
+- A `.pfx` / `.p12` bundle holds the certificate, the CA certificates and the key behind a password. Unpack it into one file (it asks for the password), then give that file as both arguments: `openssl pkcs12 -in bundle.pfx -nodes -out bundle.pem` and `./setup.sh --cert bundle.pem bundle.pem`. Delete `bundle.pem` afterwards: it holds the unprotected key. If OpenSSL 3 or later refuses an older bundle ("unsupported" algorithm, e.g. RC2 or 3DES), add `-legacy`.
+- Every `./setup.sh` run re-checks the pair in `certs/` (read-only, as the files are on disk; all but the generated self-signed one) and warns if uWSGI couldn't serve it. An expired certificate is a warning there: uWSGI still starts, browsers reject it.
+
+**How the files are used:** `docker-compose.yml` bind-mounts `certs/nautobot.crt` and `certs/nautobot.key` read-only over uWSGI's certificate paths. uWSGI reads them once at startup, and exits if it can't use them (which takes the web UI down too). That's why `--cert` checks first and then recreates the container. The container runs as UID/GID 999, so `setup.sh` sets the key to mode `640`, group 999. That's what a file copied in with `mv`, `scp` or `rsync` usually lacks, and why copying files by hand used to need a `./setup.sh` run *and* a restart. `setup.sh` generates a self-signed pair on first run (never over half a pair you supplied), so the mount source always exists. The files are gitignored; only `certs/README.md` is tracked. `reset.sh` leaves `certs/` untouched.
 
 For fully automated CA issuance (Let's Encrypt) instead of dropping files in by hand, the [production overlay](#production-considerations) runs Caddy in front of Nautobot — see `docker-compose.override.prod.yml.example`.
 
@@ -614,7 +707,7 @@ The two services join the same Compose network as Nautobot, so the Celery worker
 
 ### Log in and upload
 
-1. Open the management UI: **`http://localhost:8088`** (or `http://<FIRMWARE_BIND_ADDRESS>:<FIRMWARE_FILEBROWSER_PORT>`).
+1. Open the management UI: **`http://localhost:8088`** on the Docker host. It is plain HTTP, so it listens on localhost only by default; from your workstation use an SSH tunnel (`ssh -L 8088:localhost:8088 <host>`, then browse to `http://localhost:8088`). To reach it directly, set `FIRMWARE_ADMIN_BIND_ADDRESS` to a management-interface IP (the admin password then crosses that network unencrypted).
 2. Log in with the admin credentials. `setup.sh` generates the password and prints it (look for *"Firmware server UI admin"*); it is stored in `.env` as `FIRMWARE_ADMIN_PASSWORD`. Retrieve it any time with:
    ```bash
    grep -E '^FIRMWARE_ADMIN_(USER|PASSWORD)=' .env
@@ -650,7 +743,8 @@ All tunables live in `.env` (documented in `env.example`). Defaults are chosen t
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `FIRMWARE_BIND_ADDRESS` | `0.0.0.0` | Host interface all firmware ports bind to. Set to a management-interface IP to expose only there. |
+| `FIRMWARE_BIND_ADDRESS` | `0.0.0.0` | Host interface the device download ports bind to. Set to a management-interface IP to expose only there. |
+| `FIRMWARE_ADMIN_BIND_ADDRESS` | `127.0.0.1` | Host interface for the Filebrowser management UI (plain HTTP). `setup.sh` writes localhost; use an SSH tunnel, or set an interface IP. Unset (an older `.env`) falls back to `FIRMWARE_BIND_ADDRESS`. |
 | `FIRMWARE_FILEBROWSER_PORT` | `8088` | Host port for the authenticated management UI. |
 | `FIRMWARE_HTTPS_PORT` | `9443` | Host port for the device HTTPS download endpoint (opt-in — needs a device-trusted cert). |
 | `FIRMWARE_HTTP_PORT` | `80` | Host port for the device HTTP download endpoint (the default transfer path). Protocol-default 80 because some URL consumers cannot specify a port; freed by making the Nautobot UI HTTPS-only. Conflicts with the prod Caddy overlay — move it or pin `FIRMWARE_BIND_ADDRESS` when combining the two. |
@@ -686,7 +780,7 @@ The device endpoint is unauthenticated, so **network restriction is the access c
 
 2. **Bind address / host firewall** — because Docker's published-port NAT can rewrite the client source IP (notably with `userland-proxy` enabled, and **always** on Docker Desktop), nginx may see every external client as the Docker gateway, which defeats `allow`/`deny`. The authoritative controls are therefore:
    - Set `FIRMWARE_BIND_ADDRESS` to a specific management-interface IP so the host only accepts the connection on that interface, and/or
-   - Restrict the ports at your host firewall / VLAN ACL / security group, and/or
+   - Restrict the ports at your host firewall / VLAN ACL / security group (note: on Linux, ports Docker publishes bypass ufw and firewalld's normal input rules — filter them in the `DOCKER-USER` iptables chain, or use the `*_BIND_ADDRESS` settings), and/or
    - On Linux, set `"userland-proxy": false` in `/etc/docker/daemon.json` so nginx sees real client IPs and `allow`/`deny` works as written.
 
 > Don't make the management UI unauthenticated to simplify things — keep `firmware-download` for devices and `firmware-filebrowser` (behind a login) for humans.
@@ -733,9 +827,9 @@ service default. Beyond the required three and `ANSWER_DOMAIN` /
 `ANSWER_TIMEZONE`, `env.example` documents `ANSWER_COUNTRY`,
 `ANSWER_KEYBOARD`, `ANSWER_MAILTO`, `ANSWER_DNS_SERVER`, `ANSWER_AUTH_TOKEN`
 (optional bearer on `/answer` — prepare media with the same value),
-`ANSWER_NFV_ROLE` (→ `NFV_ROLE`), `ANSWER_ROOT_SSH_KEYS_FILE` (a container
-path under `/secrets`, e.g. `/secrets/root_ssh_keys` for
-`./secrets/root_ssh_keys`), `ANSWER_VERIFY_PHONE_HOME_SOURCE`,
+`ANSWER_NFV_ROLE` (→ `NFV_ROLE`), `ANSWER_ROOT_SSH_KEYS_FILE` (empty, or
+`/secrets/root_ssh_keys` for `./secrets/root_ssh_keys` — the container sees
+only that file, `root_password_hash` and `nodes/` of `./secrets`; after changing either file, run `docker compose restart answer-service`), `ANSWER_VERIFY_PHONE_HOME_SOURCE`,
 `ANSWER_KEY_TTL_SECONDS`, `ANSWER_CREDENTIALS_KEY_TTL_SECONDS`,
 `ANSWER_MAX_WEBHOOK_BYTES` and `ANSWER_PVE_ISO_BASE_URL`. **On Docker
 Desktop** published-port NAT always rewrites the node's source IP, so
@@ -771,7 +865,7 @@ workflow: its `docs/baremetal-install.md` "media forge" section.
 
 ## TACACS+ Server (Optional)
 
-Device AAA (authentication, authorization, accounting) for Cisco and other network gear, gated behind the `tacacs` Compose profile (off by default, like the other add-ons). It runs [Marc Huber's **tac_plus-ng**](https://github.com/MarcJHuber/event-driven-servers) (RFC 8907, TCP/49) with two data sources wired to systems you already run:
+Device AAA (authentication, authorization, accounting) for Cisco and other network gear, gated behind the `tacacs` Compose profile (off by default, like the other add-ons). It runs [**tac_plus-ng**](https://github.com/tacplus-ng/event-driven-servers) (RFC 8907, TCP/49) with two data sources wired to systems you already run:
 
 - **Users → Active Directory.** The daemon uses tac_plus-ng's own Python MAVIS/LDAP backend, which **binds to your DC as the logging-in user** — so AD password policy, lockout, and expiry are enforced by AD, not copied anywhere — and maps the user's (nested) `memberOf` groups to privilege profiles.
 - **Devices → Nautobot.** Devices carrying a Nautobot tag become TACACS+ clients, keyed by their primary IPv4. An in-container **render loop** turns Nautobot's device inventory (plus per-device keys from the Secrets framework) into the daemon's config, validates it with `tac_plus-ng -P`, and reloads on change via `SIGHUP`.
@@ -819,7 +913,7 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_NAUTOBOT_TOKEN` | Nautobot API token that activates the render loop (read-only access is enough). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ loop idle, static seed served. |
 | `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve. Tag a device, and it's rendered as a client on the next reconcile. |
 | `TACACS_DEFAULT_KEY` | Fallback shared key (32 chars, generated by setup.sh). Per-device keys override it — drop `./secrets/tacacs/<device-name>.key` (the file a Nautobot **Secret** of provider *text file* points at). |
-| `TACACS_OPEN_DEFAULT` | `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only Nautobot-tagged devices (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
+| `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only Nautobot-tagged devices (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
 
 Force an immediate reconcile instead of waiting for `TACACS_RENDER_INTERVAL`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot` (preview with `--dry-run`).
 
@@ -867,6 +961,99 @@ Validate from the device with `test aaa group tacacs+ <user> <pass> legacy` and 
 - **What to back up:** the `nautobot_tacacs` volume (rendered last-good config + accounting logs) and `./secrets/tacacs/` (per-device keys — associations are authored in Nautobot, but the key material lives only in these files).
 - **Reset:** `./reset.sh` removes the container, the `nautobot_tacacs` volume, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
 
+## Entra ID SSO (Optional)
+
+Users sign in to Nautobot with Microsoft Entra ID. Their Entra **app roles** become Nautobot groups and set the superuser/staff flags on every login. Users already signed in to Entra on their laptop (Entra-joined or registered devices, or an existing browser session) click **Continue with SSO** and are normally logged straight in.
+
+This uses Nautobot's built-in group sync (`nautobot.extras.group_sync`) and python-social-auth. Both are already in the image, so no Apps or extra packages are needed. OIDC (`social_core.backends.azuread_tenant.AzureADTenantOAuth2`, single tenant) is the recommended protocol; SAML 2.0 is supported as an alternative.
+
+**Supported versions: Nautobot 2.4.49+ (the 2.4 LTM train) and 3.3.1+.** These releases fix [GHSA-37vj-hj5p-776g](https://github.com/nautobot/nautobot/security/advisories/GHSA-37vj-hj5p-776g), where user-written templates could read other users' stored SSO tokens. The 3.0, 3.1 and 3.2 trains are not supported: none of them received that fix, and group sync on 3.0.x and 3.1.x never revokes access when the claim is empty and can log the whole SSO response, tokens included. With SSO on, `setup.sh` refuses unsupported versions and Nautobot refuses to start on them.
+
+### Entra setup: OIDC (recommended)
+
+All placeholders below (`nautobot.example.com`, `nautobot-admins`, …) are examples; use your own values.
+
+1. **App registrations → New registration.** Supported account types: *this organizational directory only* (single tenant). Redirect URI: platform **Web**, `https://nautobot.example.com/complete/azuread-tenant-oauth2/`. The URI must match the address users browse to exactly, including the trailing slash and any non-443 port.
+2. **Certificates & secrets → New client secret.** Copy the secret's **Value** (not its ID) and note its expiry date: logins fail once it expires.
+3. **App roles → Create app role**, one per access level, with *Allowed member types* including Users/Groups. The role's **Value** is what appears in the token, for example `nautobot-admins` and `nautobot-operators`.
+4. **Enterprise applications → your app → Properties → Assignment required? = Yes.** Users without an assignment then can't sign in at all. This is what closes the "missing claim" gap described in [How access is decided](#how-access-is-decided).
+5. **Enterprise applications → your app → Users and groups → Add user/group.** Choose a role for each assignment. Assigning groups needs Entra ID P1/P2.
+6. From the app registration's **Overview**, copy the **Directory (tenant) ID** and the **Application (client) ID**.
+
+### Entra setup: SAML (alternative)
+
+1. **Enterprise applications → New application → Create your own application** (non-gallery) → **Single sign-on → SAML**.
+2. **Basic SAML Configuration:** Identifier (Entity ID) `https://nautobot.example.com/`; Reply URL (ACS) `https://nautobot.example.com/complete/saml/`; Sign on URL `https://nautobot.example.com/login/`. The Sign on URL makes the My Apps tile start the login at Nautobot. Nautobot 3.2.11+ refuses logins that start at Entra (IdP-initiated) by default.
+3. **SAML Certificates:** download **Certificate (Base64)**. Remove the `BEGIN`/`END` lines and the line breaks, so the certificate body is a single line.
+4. From the **Set up** section, copy **Login URL** and **Microsoft Entra Identifier**.
+5. Create the app roles in the matching **App registration** (step 3 of the OIDC setup), then set **Assignment required? = Yes** and assign users/groups with roles (steps 4–5 above).
+6. **Attributes & Claims:** the user's roles must reach Nautobot as a claim. Entra's role claim type is `http://schemas.microsoft.com/ws/2008/06/identity/claims/role`, which is the default for `AAD_ROLES_GROUP_NAME` in SAML mode. If you name the claim differently, set `AAD_ROLES_GROUP_NAME` to that name. Nautobot requires `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name` (the UPN, used as the username) and `http://schemas.microsoft.com/identity/claims/objectidentifier` (the permanent user ID: unlike the UPN, it is never renamed or reassigned). It also picks up `.../claims/emailaddress`, `.../claims/givenname` and `.../claims/surname` when present; a user without them can still log in.
+
+Nautobot supports one SAML identity provider at a time.
+
+### Configure and start
+
+```bash
+./setup.sh -v 3.3 --with-sso          # OIDC; --with-sso=saml for SAML
+# edit .env: fill in the AAD_* values (table below)
+./setup.sh -v 3.3 --build --start --wait
+```
+
+`--with-sso` only writes `NAUTOBOT_SSO_BACKEND` to `.env`; the setting then stays on for later runs. `--start` refuses to run while a required value is empty. Later runs keep the version in `.env` unless you pass `-v`; `-v` to an unsupported train is refused while SSO is on. `--without-sso` switches SSO off and keeps the `AAD_*` values. The local login form stays available either way, so the `admin` account `setup.sh` created remains a break-glass login.
+
+To apply a change to an `AAD_*` value on a running stack, run `docker compose up -d`. After changing the version, rebuild as well (`--build`, which pulls a fresh base image while SSO is on).
+
+| Variable | Protocol | Maps to | Example |
+|---|---|---|---|
+| `NAUTOBOT_SSO_BACKEND` | both | which backend is enabled | `oidc`, `saml`, or empty (off) |
+| `AAD_ROLES_GROUP_NAME` | both | `SSO_CLAIMS_GROUP`: the **name of the claim** that carries the roles, not a group name. Empty = `roles` (OIDC) or `http://schemas.microsoft.com/ws/2008/06/identity/claims/role` (SAML). | `roles` |
+| `AAD_SUPERUSER_GROUPS` | both | `SSO_SUPERUSER_GROUPS` (comma-separated; spaces trimmed, empty entries dropped) | `nautobot-admins` |
+| `AAD_STAFF_GROUPS` | both | `SSO_STAFF_GROUPS` (same format) | `group-x,group-y` |
+| `AAD_OAUTH2_TENANT_ID` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_TENANT_ID` | `00000000-0000-0000-0000-000000000000` |
+| `AAD_OAUTH2_KEY` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_KEY` | `<application-client-id>` |
+| `AAD_OAUTH2_SECRET` | oidc, required | `SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_SECRET` | `<client-secret>` |
+| `AAD_SAML_SP_ENTITY_ID` | saml, required | `SOCIAL_AUTH_SAML_SP_ENTITY_ID` (the Identifier you entered in Entra) | `https://nautobot.example.com/` |
+| `AAD_SAML_IDP_ENTITY_ID` | saml, required | IdP `entity_id` ("Microsoft Entra Identifier") | `https://sts.windows.net/00000000-…/` |
+| `AAD_SAML_IDP_SSO_URL` | saml, required | IdP `url` ("Login URL") | `https://login.microsoftonline.com/00000000-…/saml2` |
+| `AAD_SAML_IDP_CERT` | saml, required | IdP `x509cert` (one-line Base64 body) | `MIIC8D…` |
+
+A required value that is missing stops Nautobot at startup with an `ImproperlyConfigured` error naming the variable; the error never contains the value. To sync only some roles into Nautobot groups, set Nautobot's own `NAUTOBOT_SSO_SYNC_GROUPS` (superuser/staff still come from the whole claim).
+
+Every role in the claim becomes a Nautobot **group** of the same name, created on first sight with no permissions. Grant permissions to those groups in **Admin → Permissions**. Superusers need none.
+
+### Login page
+
+With SSO on, the login page shows **Continue with SSO** first, with a **Sign in with a local account** button below it. Clicking that shows the username/password form, with the cursor in the username field; after a failed local login the form is shown straight away. The form stays for local accounts, such as the superuser `setup.sh` created, so you can still get in if Entra is unavailable. Turning SSO off restores Nautobot's stock login page.
+
+This is a small override, `templates/sso/login.html`, that builds on Nautobot's own login page: CSS moves the SSO button up, and a short script collapses the local form behind the button. Only that script hides the form, and only after it has found the parts of the page it needs, so with JavaScript off, or if a Nautobot upgrade changes the page, the form is simply shown (and if the CSS stops matching, the stock layout shows, with the SSO button below the form); `tests/test_sso_config.py` flags this. The stock page also shows if the containers can't read `templates/` (e.g. a checkout made with a restrictive umask). `setup.sh` checks this in step [7/7] and repairs it; by hand it is `chmod -R o+rX templates`, then `docker compose restart nautobot`. To add a note for your users as well, set `NAUTOBOT_BANNER_LOGIN` in `.env` (Markdown, shown above the login form) or use **Admin → Configuration → Banners**.
+
+### Verify a login
+
+1. In a private browser window, open `https://nautobot.example.com/login/` and click **Continue with SSO**. Entra should send you back logged in.
+2. As an admin, open **Admin → Users → the new user** and check that **Superuser status / Staff status** and **Groups** match the user's Entra roles.
+3. Check the claim Nautobot received. For OIDC, the ID token is stored with the user's social-auth record, and this prints only its `roles` claim:
+
+   ```bash
+   docker compose exec nautobot nautobot-server nbshell --command '
+   import base64, json
+   from social_django.models import UserSocialAuth
+   token = UserSocialAuth.objects.filter(user__username="<username>").latest("modified").extra_data["id_token"]
+   payload = token.split(".")[1]
+   print(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("roles"))'
+   ```
+
+   Do this once for a user assigned a **non-admin** role. A list such as `['nautobot-operators']` confirms Entra sends the claim to every assigned user, which is what the access model below relies on. `None` means the claim is absent: see [troubleshooting](#sso-login-works-but-groupsflags-dont-change).
+4. Change that user's role in Entra and log in again. The groups and flags should follow.
+
+### How access is decided
+
+> **Warning — sync replaces access at every SSO login.** Groups and the superuser/staff flags of an SSO user are overwritten from the token each time they log in. Groups added by hand in Nautobot to an SSO user are removed at their next login. Manage access in Entra.
+
+- **Role changed or removed in Entra:** takes effect at the user's **next SSO login**, not before.
+- **User unassigned or disabled in Entra:** they can no longer sign in, but **Nautobot is not told.** Their superuser/staff flags stay set in the database, existing browser sessions run until they expire, and **their API tokens keep working.** When offboarding, also deactivate the user in **Admin → Users** (untick *Active*) and delete their API tokens.
+- **Missing claim:** Nautobot treats a token *without* the roles claim as "say nothing": access stays as it was and a warning is logged. An *empty* claim revokes all groups and flags. Microsoft's documentation does not state whether Entra omits `roles` or sends it empty for a user with no role; its general rule is that claims are only present when they have a value. With **Assignment required? = Yes**, a user must be assigned to the app to sign in, and assigning a user to an app that defines app roles normally means picking a role, so a user losing all roles can't log in at all. That's why step 4 of the setup is not optional. One exception: an assignment made before the app had roles (or through the API without a role) is *Default Access*, which carries no role. Check **Users and groups** for assignments whose role reads *Default Access* and replace them. Step 3 of *Verify a login* confirms the claim is present for an assigned user.
+- **Usernames:** OIDC users are named from the token's display name (python-social-auth's Azure AD behavior); SAML users from their UPN. Switching protocols later creates new accounts.
+
 ## Troubleshooting
 
 Issues that have come up enough to be worth documenting. Each entry says what you'll see, why it happens, and how to recover.
@@ -900,7 +1087,7 @@ Common causes:
 
 Both healthchecks read files the Nautobot processes touch themselves, so no Django boot happens per check:
 
-- **Worker** — `/tmp/nautobot_celery_worker_ready` must exist and `/tmp/nautobot_celery_worker_heartbeat` must have been touched within 30 s (the worker touches it every second). These files exist only when `NAUTOBOT_CELERY_HEALTH_PROBES_AS_FILES=true`, which `docker-compose.yml` sets on the worker, and only on **Nautobot ≥ 2.4.24 / ≥ 3.0.1**. Every `setup.sh -v` train (2.4, 3.0, 3.1, 3.2) resolves to a release above that floor; a hand-pinned patch tag below it fails the check permanently.
+- **Worker** — `/tmp/nautobot_celery_worker_ready` must exist and `/tmp/nautobot_celery_worker_heartbeat` must have been touched within 30 s (the worker touches it every second). These files exist only when `NAUTOBOT_CELERY_HEALTH_PROBES_AS_FILES=true`, which `docker-compose.yml` sets on the worker, and only on **Nautobot ≥ 2.4.24 / ≥ 3.0.1**. Every `setup.sh -v` train (2.4, 3.0, 3.1, 3.2, 3.3) resolves to a release above that floor; a hand-pinned patch tag below it fails the check permanently.
 - **Beat** — `/tmp/nautobot_celery_beat_heartbeat` must have been touched within 60 s (beat touches it every scheduler tick, ≤ 5 s apart; Nautobot ≥ 2.2.0, no opt-in).
 
 The check prints why it failed. Read the last few results:
@@ -915,13 +1102,13 @@ If the files are missing on a supported version, the process is genuinely stuck 
 
 The repo sync and the bootstrap run are Celery tasks, and Nautobot answers `503 Service Unavailable` ("No celery workers running") to every request that would queue one while no worker is registered. `--wait` only waits for the web container, and a `--build --start` run usually recreates the worker too, which then needs another 30-60 s to register. The bring-up therefore retries the 503 for up to 5 minutes; this refusal means no worker registered in that time.
 
-**Fix:** `docker compose ps celery_worker` should show `healthy`. If it doesn't, `docker compose logs --tail 100 celery_worker` shows why (see [`celery_worker` or `celery_beat` reports unhealthy](#celery_worker-or-celery_beat-reports-unhealthy)). Once it is healthy, re-run only the bring-up, without `--build`/`--start` so nothing is recreated: `./setup.sh -v <your train> --with-nfv-jobs`.
+**Fix:** `docker compose ps celery_worker` should show `healthy`. If it doesn't, `docker compose logs --tail 100 celery_worker` shows why (see [`celery_worker` or `celery_beat` reports unhealthy](#celery_worker-or-celery_beat-reports-unhealthy)). Once it is healthy, re-run only the bring-up, without `--build`/`--start` so nothing is recreated: `./setup.sh --with-nfv-jobs`.
 
 ### `--with-nfv-jobs` stops with "REFUSED (Nautobot API error)" or "REFUSED (Nautobot API unreachable)"
 
 A Nautobot API call in the bring-up failed. The message names the call, the HTTP status and Nautobot's reason. Common causes: `401`/`403` means `NAUTOBOT_SUPERUSER_API_TOKEN` in `.env` doesn't match a token in Nautobot (see ["I lost the admin password / API token"](#i-lost-the-admin-password--api-token)); `400` on `POST /extras/git-repositories/` means a repository with that name already exists under a different URL (rename it, or set `NFV_JOBS_REPO_URL` to match it); "unreachable" means nothing answered on `https://localhost` — check `docker compose ps nautobot`.
 
-**Fix:** correct the cause, then re-run `./setup.sh -v <your train> --with-nfv-jobs` (it is idempotent).
+**Fix:** correct the cause, then re-run `./setup.sh --with-nfv-jobs` (it is idempotent).
 
 ### `./load-test-data.sh` fails with unique-constraint errors
 
@@ -978,19 +1165,47 @@ docker compose logs tacacs | grep 'AD TLS check'
 | `TACACS_AD_CA_FILE=… does not exist` | Fix the path; it's the path *inside* the container (`/secrets/tacacs/...`). |
 | `certificate has expired` | Renew the DC certificate, then re-export its CA if the CA changed. |
 
-`TACACS_AD_TLS_VERIFY=false` is the (lab-only) escape hatch; the entrypoint logs a WARNING while it's set.
+`TACACS_AD_TLS_VERIFY=false` is the (lab-only) escape hatch; the entrypoint logs a WARNING while it's set. It turns off the certificate check, not encryption: an `ldap://` URL then uses StartTLS, so a DC without TLS refuses every login (there is no cleartext LDAP).
 
 ### TACACS+: AD login behavior from the MAVIS hardening
 
-`tacacs/patch_mavis.py` patches upstream's LDAP module at build time (each patch must match exactly once, or the build fails). It produces these visible effects:
+`tacacs/patch_mavis.py` adjusts upstream's LDAP module at build time: it applies one patch (skip disabled accounts) and checks that upstream's own fixes for the rest are still there. Each patch anchor and each check must match exactly once, or the build fails, so a version bump that drops a fix can't slip through. The visible effects:
 
 | You see | Why | What to do |
 |---|---|---|
 | A **disabled** AD account is refused even for authorization-only lookups | The AD user filter excludes `userAccountControl` bit 2. Upstream returned group membership (e.g. priv 15) for disabled users on INFO lookups. | Expected. |
 | A user who is in a group called `NetAdmins` gets no privilege | With `TACACS_AD_GROUP_BASE_DN` set, only `CN=<group>,<that DN>` counts. | Put the user in the real group, or fix `TACACS_AD_GROUP_BASE_DN`. |
-| `ERROR: TACACS_AD_URLS entry 'ldap://…' is not ldaps:// and is IGNORED` | With validation on, plain `ldap://` would send passwords in cleartext (the module's STARTTLS branch is unreachable). | Use `ldaps://`. |
+| `ERROR: TACACS_AD_URLS entry 'ldap://…' is not ldaps:// and is IGNORED` | Only `ldaps://` is supported here (upstream now forces StartTLS on `ldap://`, which this stack doesn't configure or test). | Use `ldaps://`. |
 | `ERROR: TACACS_AD_TLS_NAME entry '…' contains '*', ignored` | ldap3 treats `*` as "accept any certificate name". | List the real name(s). |
-| Each failed login counts **once** toward AD lockout | Upstream re-bound as the *previous* user on the next request, so failures counted twice and stale passwords locked users out after a password change. The module now re-binds as the service account on every request. | Expected. |
+| Each failed login counts **once** toward AD lockout | Older upstream re-bound as the *previous* user on the next request, so failures counted twice. Upstream now binds users on a separate connection; the build checks that this is still so. | Expected. |
+
+### SSO: Nautobot won't start after enabling SSO
+
+`docker compose logs nautobot` ends in `ImproperlyConfigured`:
+
+- **`AAD_… must be set when NAUTOBOT_SSO_BACKEND=…`** — fill in the named value in `.env`, then `docker compose up -d`.
+- **`Entra ID SSO needs Nautobot 2.4.49+ or 3.3.1+ (running X)`** — the running image is too old, or on an unsupported train (3.0–3.2): switch with `./setup.sh -v 3.3`. A floating train such as `-v 2.4` can still be an old locally cached base image: rebuild with `docker compose build --pull`, then `docker compose up -d`. Or switch SSO off with `./setup.sh --without-sso`.
+
+### SSO: Entra shows an error instead of returning to Nautobot
+
+- **Redirect URI mismatch** — the URI registered in Entra must equal `https://<the address in the browser>/complete/azuread-tenant-oauth2/` (OIDC) or `/complete/saml/` (SAML) exactly, trailing slash and port included.
+- **User not assigned to the application** — expected with *Assignment required? = Yes* for users without a role assignment. Assign them a role.
+- **Invalid client secret** — the secret expired, or the secret's ID was pasted instead of its Value.
+
+### SSO: the browser shows an empty response on the way back from Entra
+
+The browser reports `ERR_EMPTY_RESPONSE` (or "connection reset") on `/complete/…`, and `docker compose logs nautobot` shows `invalid request block size: … (max 4096)`. The callback URL carries a long authorization code, and with cookies it no longer fits in uWSGI's request-header buffer. `docker-compose.yml` sets the buffer to 32768 bytes (`NAUTOBOT_UWSGI_BUFFER_SIZE`); an install from before that change still has the image's 4096. Update the repository and run `docker compose up -d`. If the log reports a block size above 32768, set `NAUTOBOT_UWSGI_BUFFER_SIZE=65535` (uWSGI's maximum) in `.env` and run `docker compose up -d` again.
+
+### SSO: login works but groups/flags don't change
+
+Group sync logs a warning when the claim is missing: `docker compose logs nautobot | grep -i "claim from SSO"`. The warning lists the names of the claims the token *did* contain; it never logs their values. Common causes:
+
+- **The user has no app role.** The assignment has no role, or *Assignment required?* is off and the user isn't assigned. Fix the assignment in Entra.
+- **The claim name doesn't match.** `AAD_ROLES_GROUP_NAME` must be the claim's exact name: `roles` for OIDC, or the role claim type for SAML (`http://schemas.microsoft.com/ws/2008/06/identity/claims/role` unless you renamed it). Empty uses the right default.
+- **The roles are on a different app.** App roles must be defined on the same app registration whose client ID (OIDC) or enterprise application (SAML) Nautobot uses.
+- **SAML only:** the role claim is not issued. Check *Attributes & Claims*.
+
+When a claim *is* present, roles that are not in `AAD_SUPERUSER_GROUPS` / `AAD_STAFF_GROUPS` still become groups but grant no flags. Compare spellings exactly; matching is case-sensitive.
 
 ### GitLab won't start — port 8080 / 8443 / 2222 already in use
 
@@ -1054,14 +1269,15 @@ The repository ships [`docker-compose.override.prod.yml.example`](docker-compose
 cp docker-compose.override.prod.yml.example docker-compose.override.yml
 # Edit docker-compose.override.yml + create a Caddyfile alongside it (both gitignored).
 # Then update .env for production and bring the stack up:
-./setup.sh -v 3.1 --build --start --wait
+./setup.sh -v 3.3 --build --start --wait
 ```
 
 Other items the override doesn't (and shouldn't) handle for you:
 
 - **Set `NAUTOBOT_ENV=production`** in `.env` once you've pivoted beyond lab use. This locks `reset.sh` and `load-test-data.sh` behind the deliberately-verbose `--allow-production-destroy` flag and forces typed env-name confirmation for `restore.sh`. See [Environment tier guard](#environment-tier-guard).
-- **Set `NAUTOBOT_ALLOWED_HOSTS`** to your actual FQDN(s). `*` is fine for lab; not for production.
-- **Set `CSRF_TRUSTED_ORIGINS` and cookie secure flags** in `nautobot_config.py` — see [Integrating with the API](#integrating-with-the-api) for the snippet.
+- **Set `NAUTOBOT_ALLOWED_HOSTS`** to your actual FQDN(s). `*` is fine for lab; not for production. The stack's internal names are added for you.
+- **Set `NAUTOBOT_CSRF_TRUSTED_ORIGINS`** in `.env` to the proxy's origin (e.g. `https://nautobot.example.com`). Secure cookies are already on.
+- **Firewall the published ports.** On Linux, ports Docker publishes (443, and the add-ons' 49, 80, 8800, 9443) bypass ufw and firewalld's normal input rules: filter them in the `DOCKER-USER` iptables chain, or bind add-ons to a management IP with their `*_BIND_ADDRESS` settings.
 - **Use strong, unique passwords** for Postgres and the superuser account. `setup.sh` generates 24-char random ones, but if you've reused or weakened them, regenerate.
 - **Back up Postgres and media regularly** — `./backup.sh` writes to `./backups/` by default; point `--dir` at a path your existing backup tooling replicates/snapshots/uploads.
 - **Consider managed Postgres and Valkey** (RDS/Cloud SQL, ElastiCache/Memorystore) for HA deployments — drop the matching service from compose and point `NAUTOBOT_DB_HOST` / `NAUTOBOT_REDIS_HOST` externally.

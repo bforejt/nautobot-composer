@@ -27,7 +27,6 @@ import secrets
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.request
 
 STATE_DIR = "/var/lib/tac_plus-ng"
@@ -102,6 +101,7 @@ def fetch_devices():
             query ($tag: [String]) {
               tags(name: $tag) { name }
               devices(tags: $tag) {
+                id
                 name
                 primary_ip4 { host }
               }
@@ -120,7 +120,11 @@ def fetch_devices():
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.load(resp)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+        if not isinstance(payload, dict):
+            raise ValueError("response is not a JSON object")
+    # Any failure (URLError, http.client.HTTPException, bad JSON, ...) is an
+    # outage, never an empty inventory.
+    except Exception as exc:
         log(f"Nautobot query failed ({exc}) — keeping last-good config")
         return None
 
@@ -142,6 +146,12 @@ def fetch_devices():
     devices = []
     for dev in data.get("devices") or []:
         ip = (dev.get("primary_ip4") or {}).get("host")
+        if not (dev.get("name") or "").strip():
+            # Device.name is nullable in Nautobot; there is no identifier or
+            # per-device key file to render for it.
+            log(f"unnamed device (id {dev.get('id')}, primary IPv4 "
+                f"'{safe_comment(str(ip))}') — skipped; give it a name in Nautobot")
+            continue
         if not ip:
             log(f"device '{dev.get('name')}' has no primary IPv4 — skipped")
             continue
@@ -209,7 +219,7 @@ def build_config(devices, dry_run=False):
     admin_group = env("TACACS_ADMIN_GROUP")
     readonly_group = env("TACACS_READONLY_GROUP")
     ad_urls = env("TACACS_AD_URLS")
-    open_default = env("TACACS_OPEN_DEFAULT", "true").lower() == "true"
+    open_default = env("TACACS_OPEN_DEFAULT", "false").lower() == "true"
     # Break-glass: a single LOCAL priv-15 user whose password is a crypt hash.
     # It authenticates against that local hash regardless of AD/Nautobot state —
     # a standing emergency account, present in every render (seed included).
@@ -223,6 +233,16 @@ def build_config(devices, dry_run=False):
             bg_hash = fh.read().strip()
     except OSError:
         pass
+    # Settings that would make -P fail (duplicate user / group) are refused
+    # here with a clear ERROR, instead of freezing every future render.
+    if bg_hash and safe_ident(bg_user) == "healthcheck":
+        log("ERROR: TACACS_BREAKGLASS_USER must not be 'healthcheck' (the renderer's "
+            "loopback healthcheck user); break-glass user NOT rendered — pick another name")
+        bg_hash = ""
+    if admin_group and admin_group == readonly_group:
+        log(f"ERROR: TACACS_ADMIN_GROUP and TACACS_READONLY_GROUP are both '{admin_group}'; "
+            "mapping it to readonly only (fail closed) — set two different groups")
+        admin_group = ""
     health_pw = healthcheck_password(persist=not dry_run)
 
     out = []
@@ -280,23 +300,42 @@ def build_config(devices, dry_run=False):
         out.append("        address = 0.0.0.0/0")
         out.append(f"        key = {cfg_quote(default_key)}")
         out.append("    }")
-    # Track rendered identifiers so two Nautobot names that sanitize to the
-    # same token (e.g. "a/b" and "a b" -> "a_b") don't emit duplicate device
-    # blocks and fail the whole -P validation — one bad name would otherwise
-    # freeze the entire config.  Colliders get a numeric suffix, with a log.
-    seen_idents = {}
+    # One bad Nautobot device must never fail the whole -P validation (that
+    # freezes the entire config, or crash-loops a first boot), so:
+    #   * a name that is one of the renderer's own device identifiers above
+    #     ("Host already defined") is skipped;
+    #   * an address already taken by the blocks above or by an earlier device
+    #     ("Address already assigned") is skipped — devices arrive sorted, so
+    #     the same device wins every cycle;
+    #   * two names that sanitize to the same token (e.g. "a/b" and "a b" ->
+    #     "a_b") get a numeric suffix, with a log.
+    reserved = {"healthcheck-localhost"}
+    addr_owner = {"127.0.0.1": "healthcheck-localhost"}
+    if open_default:
+        reserved.add("world")
+        addr_owner["0.0.0.0/0"] = "world"
+    used_idents = set(reserved)
     for name, ip in devices:
         if not valid_address(ip):
             log(f"device '{safe_comment(name)}' has a non-IP address '{safe_comment(str(ip))}' — skipped")
             continue
         ident = safe_ident(name)
-        if ident in seen_idents:
-            seen_idents[ident] += 1
-            new_ident = f"{ident}-{seen_idents[ident]}"
-            log(f"device name '{safe_comment(name)}' collides on identifier '{ident}' — rendering as '{new_ident}'")
-            ident = new_ident
-        else:
-            seen_idents[ident] = 1
+        if ident in reserved:
+            log(f"device '{safe_comment(name)}' — skipped: '{ident}' is reserved for the "
+                "renderer's own device entry; rename the device in Nautobot")
+            continue
+        if ip in addr_owner:
+            log(f"device '{safe_comment(name)}' — skipped: address {ip} is already used by "
+                f"'{addr_owner[ip]}'; fix the duplicate primary IPv4 in Nautobot")
+            continue
+        if ident in used_idents:
+            n = 2
+            while f"{ident}-{n}" in used_idents:
+                n += 1
+            log(f"device name '{safe_comment(name)}' collides on identifier '{ident}' — rendering as '{ident}-{n}'")
+            ident = f"{ident}-{n}"
+        used_idents.add(ident)
+        addr_owner[ip] = safe_comment(name)
         key, dedicated = device_key(name)
         origin = "per-device secret" if dedicated else "stack default key"
         # safe_comment strips control chars so a crafted name cannot break out

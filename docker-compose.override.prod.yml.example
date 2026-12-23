@@ -23,7 +23,7 @@
 #     with your actual FQDN, and set `tls your-email@example.com` to a
 #     real address Let's Encrypt will use for renewal notices.
 #   - In .env: set NAUTOBOT_ALLOWED_HOSTS to your FQDN and add
-#     CSRF_TRUSTED_ORIGINS=https://your.fqdn (and matching CORS_*
+#     NAUTOBOT_CSRF_TRUSTED_ORIGINS=https://your.fqdn (and matching CORS_*
 #     settings if you have a separate API consumer on a different
 #     origin — see README "Integrating with Nautobot's API").
 #
@@ -38,9 +38,9 @@
 #   - External managed Valkey/Redis (ElastiCache, Memorystore).  Same
 #     idea — drop the `redis` service and point NAUTOBOT_REDIS_HOST
 #     externally.
-#   - Authentication beyond local users.  Nautobot supports SSO/OIDC,
-#     LDAP, and SAML via nautobot_config.py settings — uncomment the
-#     CSRF/cookie lines there once you're behind TLS.
+#   - Authentication beyond local users: Entra ID SSO is built in
+#     (./setup.sh --with-sso; README "Entra ID SSO").  Secure cookies are
+#     always on (the stack is HTTPS-only), so nothing to change there.
 
 services:
   # ---------------------------------------------------------------------------

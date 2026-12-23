@@ -9,9 +9,9 @@
 ; start/stop interface, journald integration for the wrapper-level
 ; events, and ordering against other systemd units.
 ;
-; Opt-in add-ons (GitLab, firmware server) are covered automatically:
-; Compose reads COMPOSE_PROFILES from the .env file in WorkingDirectory,
-; so profiles enabled there (via `setup.sh --with-gitlab/--with-firmware`)
+; Opt-in add-ons (GitLab, firmware server, TACACS+, answer service) are
+; covered automatically: Compose reads COMPOSE_PROFILES from the .env file in
+; WorkingDirectory, so profiles enabled there (via setup.sh --with-<add-on>)
 ; are included in both ExecStart and ExecStop below.  No unit edits needed.
 ;
 ; Install (Linux only):

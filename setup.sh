@@ -15,19 +15,37 @@
 # so this works identically on Linux and macOS without sudo.
 #
 # Usage:
-#   ./setup.sh                        Latest Nautobot 3.1 on Python 3.12
+#   ./setup.sh                        Latest Nautobot 3.3 on Python 3.12
 #   ./setup.sh -v 3.0                 Nautobot 3.0 on Python 3.12
 #   ./setup.sh -v 2.4                 Nautobot 2.4 on Python 3.12
-#   ./setup.sh -v 3.1 -p 3.11        Nautobot 3.1 on Python 3.11
+#   ./setup.sh -v 3.3 -p 3.11        Nautobot 3.3 on Python 3.11
+#   ./setup.sh --upgrade              Back up, then move a running stack to
+#                                     the latest patch of its train
 #   ./setup.sh --debug                Enable bash trace (set -x)
+#
+# Without -v, an existing install keeps the version already in .env; the
+# 3.3 default applies to a new install.
 # =============================================================================
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
-NAUTOBOT_VERSION="3.1"
+NAUTOBOT_VERSION="3.3"
 PYTHON_VERSION="3.12"
+VERSION_EXPLICIT=false
+PYTHON_EXPLICIT=false
 DEBUG_MODE=false
+# --upgrade[=X.Y.Z]: in-place patch upgrade of a running stack (see the
+# "Patch upgrade" block below).  Empty target = latest patch of the train.
+UPGRADE=false
+UPGRADE_TARGET=""
+DRY_RUN=false
+# --cert [CERT KEY] [--cert-chain FILE]: install / re-check the web TLS
+# certificate and apply it (see "Web TLS certificate" below).
+CERT_MODE=false
+CERT_SRC=""
+CERT_KEY_SRC=""
+CERT_CHAIN_SRC=""
 DO_BUILD=false
 DO_START=false
 DO_WAIT=false
@@ -40,6 +58,9 @@ FORGE=""
 NFV_JOBS=""
 NFV_SECRETS=""
 PROFILE_TACACS=""
+# Entra ID SSO switch (--with-sso[=oidc|saml] / --without-sso).  Empty = leave
+# NAUTOBOT_SSO_BACKEND in .env untouched; oidc/saml/off = set or clear it.
+SSO_MODE=""
 # Explicit device-facing firmware base URL (--firmware-url).  Empty = derive
 # from the host's primary IP where needed (see FIRMWARE_BASE_URL handling).
 FIRMWARE_URL=""
@@ -48,13 +69,62 @@ FIRMWARE_URL=""
 ASVC_PIN=""
 
 while [[ $# -gt 0 ]]; do
+    # Arguments are parsed before 'set -u': without this check a missing
+    # value made 'shift 2' fail and the loop spin forever.
+    case "$1" in
+        -v|--version|-p|--python)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                example=3.12
+                [[ "$1" == -v || "$1" == --version ]] && example=3.3
+                echo "ERROR: $1 needs a value (e.g. $1 ${example})." >&2
+                exit 1
+            fi
+            ;;
+    esac
     case "$1" in
         -v|--version)
             NAUTOBOT_VERSION="$2"
+            VERSION_EXPLICIT=true
             shift 2
             ;;
         -p|--python)
             PYTHON_VERSION="$2"
+            PYTHON_EXPLICIT=true
+            shift 2
+            ;;
+        --upgrade|--upgrade=*)
+            UPGRADE=true
+            UPGRADE_TARGET="${1#--upgrade}"
+            UPGRADE_TARGET="${UPGRADE_TARGET#=}"
+            if [[ -n "$UPGRADE_TARGET" && ! "$UPGRADE_TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "ERROR: $1 — the target must be a patch release like --upgrade=3.3.1" >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        --cert)
+            CERT_MODE=true
+            shift
+            if [[ $# -ge 2 && "$1" != -* && "$2" != -* ]]; then
+                CERT_SRC="$1"
+                CERT_KEY_SRC="$2"
+                shift 2
+            elif [[ $# -ge 1 && "$1" != -* ]]; then
+                echo "ERROR: --cert takes the certificate AND its key: ./setup.sh --cert my.crt my.key" >&2
+                echo "       (or no files, to re-check and apply what is already in certs/)." >&2
+                exit 1
+            fi
+            ;;
+        --cert-chain)
+            CERT_CHAIN_SRC="${2:-}"
+            if [[ -z "$CERT_CHAIN_SRC" || "$CERT_CHAIN_SRC" == -* ]]; then
+                echo "ERROR: --cert-chain needs a file: the CA's intermediate certificate(s)." >&2
+                exit 1
+            fi
             shift 2
             ;;
         --build)
@@ -105,6 +175,23 @@ while [[ $# -gt 0 ]]; do
             PROFILE_TACACS="$new"
             shift
             ;;
+        --with-sso|--with-sso=*|--without-sso)
+            case "$1" in
+                --without-sso)               new=off ;;
+                --with-sso|--with-sso=oidc)  new=oidc ;;
+                --with-sso=saml)             new=saml ;;
+                *)
+                    echo "ERROR: $1 — the SSO protocol must be oidc or saml (e.g. --with-sso=saml)." >&2
+                    exit 1
+                    ;;
+            esac
+            if [[ -n "$SSO_MODE" && "$SSO_MODE" != "$new" ]]; then
+                echo "ERROR: conflicting --with-sso / --without-sso flags." >&2
+                exit 1
+            fi
+            SSO_MODE="$new"
+            shift
+            ;;
         --enable-forge|--disable-forge)
             new=$([[ "$1" == --disable-* ]] && echo off || echo on)
             if [[ -n "$FORGE" && "$FORGE" != "$new" ]]; then
@@ -153,13 +240,38 @@ while [[ $# -gt 0 ]]; do
             cat <<'HELP'
 Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--with-answer-service] [--answer-service-version TAG]
-                  [--with-tacacs] [--firmware-url URL]
+                  [--with-tacacs] [--with-sso[=oidc|saml]] [--firmware-url URL]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
+       ./setup.sh --upgrade[=X.Y.Z] [--dry-run]
 
 Options:
-  -v, --version VERSION   Nautobot version (default: 3.1)
-  -p, --python  PYTHON    Python version suffix (default: 3.12)
+  -v, --version VERSION   Nautobot version.  An existing install keeps the
+                          version in .env unless -v is given; a new install
+                          defaults to 3.3
+  -p, --python  PYTHON    Python version suffix (default: the one in .env,
+                          else 3.12)
+      --upgrade[=X.Y.Z]   In-place patch upgrade of a running stack: back up
+                          the database and media (./backup.sh), pull the
+                          PostgreSQL 17.x / Valkey 8.x patch images, rebuild
+                          on fresh base images, run the migrations once, and
+                          check the running version.  Bare --upgrade = latest
+                          patch of the train in .env (e.g. 3.3.0 -> 3.3.1).
+                          Stays on the train and never downgrades: a minor or
+                          major move is -v (README: Upgrade Nautobot).
+                          GitLab and the answer service are not touched
+      --dry-run           With --upgrade: print the plan, change nothing
+      --cert [CERT KEY]   Install a CA-issued web certificate and its private
+                          key (e.g. --cert nautobot.example.com.crt
+                          nautobot.example.com.key) and apply it: checks the
+                          pair (formats, match, expiry, chain, hostnames),
+                          copies it to certs/ (the old pair is kept as
+                          *.previous), fixes permissions, restarts only the
+                          nautobot container, and confirms port 443 serves
+                          it.  No rebuild.  Without files: re-check and apply
+                          the pair already in certs/.  Runs on its own
+      --cert-chain FILE   With --cert: the CA's intermediate certificate(s),
+                          appended after your certificate
       --with-gitlab       Enable the GitLab add-on: adds 'gitlab' to
                           COMPOSE_PROFILES in .env, so it starts with the
                           stack ('up -d', reboot, systemd unit)
@@ -182,10 +294,8 @@ Options:
                           (ANSWER_SERVICE_VERSION), e.g. v0.1.0.  The
                           nautobot-proxmox jobs refuse a service older than
                           they require, so after a repo sync move the pin to
-                          a tag they accept and pull.  Pass -v too on an
-                          existing install (every run re-pins NAUTOBOT_VERSION
-                          to its default).  Written even when the profile is
-                          off (inert until it is enabled)
+                          a tag they accept and pull.  Written even when
+                          the profile is off (inert until it is enabled)
       --without-answer-service
                           Disable the answer-service add-on
       --enable-forge      Turn on the answer service's media forge (implies
@@ -220,6 +330,16 @@ Options:
                           Active Directory users + Nautobot-rendered device
                           inventory — see README)
       --without-tacacs    Disable the TACACS+ add-on
+      --with-sso[=oidc|saml]
+                          Enable Microsoft Entra ID single sign-on with
+                          app-role group sync (bare --with-sso = oidc).
+                          Writes NAUTOBOT_SSO_BACKEND to .env; fill in the
+                          AAD_* values there (see README: Entra ID SSO).
+                          Needs Nautobot 2.4.49+ or 3.3.1+ — refused on
+                          the 3.0, 3.1 and 3.2 trains.  --start refuses while
+                          a required AAD_* value is empty
+      --without-sso       Disable SSO (clears NAUTOBOT_SSO_BACKEND; the
+                          AAD_* values are kept).  Local logins work either way
       --firmware-url URL  Device-facing firmware download base URL, written
                           to .env as FIRMWARE_BASE_URL and passed through to
                           the Nautobot worker (used by the nautobot-upgrades
@@ -262,9 +382,7 @@ Examples:
 
   # Move the answer service to a newer published tag (after syncing the
   # nautobot-proxmox jobs — they refuse an older service), then pull it.
-  # Pass -v on an existing install: every run re-pins NAUTOBOT_VERSION to its
-  # default (editing ANSWER_SERVICE_VERSION in .env by hand avoids that).
-  ./setup.sh -v 3.1 --answer-service-version v0.2.0
+  ./setup.sh --answer-service-version v0.2.0
   docker compose pull answer-service && docker compose up -d
 
   # Enable the firmware server on an existing install and start it.
@@ -274,14 +392,25 @@ Examples:
   # the host IP (multi-homed host, or a CA-certified DNS name).
   ./setup.sh --with-firmware --firmware-url http://192.0.2.10/images/ --start
 
+  # Patch upgrade of a running stack (backs up first; e.g. 3.3.0 -> 3.3.1).
+  ./setup.sh --upgrade --dry-run     # show the plan
+  ./setup.sh --upgrade
+
+  # Install a CA-issued web certificate (no rebuild needed).
+  ./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key
+
   # Switch to a different Nautobot version on an existing install.
   ./setup.sh -v 3.0 --build --start --wait
 
   # Older Nautobot 2.x line.
   ./setup.sh -v 2.4 --build --start --wait
 
+  # Turn on Entra ID SSO (OIDC), then fill in the AAD_* values in .env.
+  ./setup.sh -v 3.3 --with-sso
+  ./setup.sh -v 3.3 --build --start --wait
+
   # Pin a different Python version.
-  ./setup.sh -v 3.1 -p 3.11
+  ./setup.sh -v 3.3 -p 3.11
 HELP
             exit 0
             ;;
@@ -292,6 +421,37 @@ HELP
             ;;
     esac
 done
+
+if [[ -n "$CERT_CHAIN_SRC" && "$CERT_MODE" != true ]]; then
+    echo "ERROR: --cert-chain only applies to --cert." >&2
+    exit 1
+fi
+if [[ "$CERT_MODE" == true ]]; then
+    if [[ "$UPGRADE" == true || "$DO_BUILD" == true || "$DO_START" == true || "$DRY_RUN" == true \
+          || "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true || -n "$SSO_MODE" \
+          || -n "$PROFILE_GITLAB$PROFILE_FIRMWARE$PROFILE_ANSWER_SERVICE$PROFILE_TACACS" \
+          || -n "$FORGE$NFV_JOBS$NFV_SECRETS$FIRMWARE_URL$ASVC_PIN" ]]; then
+        echo "ERROR: --cert runs on its own (it only touches certs/ and restarts nautobot)." >&2
+        echo "       Run it separately: ./setup.sh --cert CERT KEY" >&2
+        exit 1
+    fi
+fi
+if [[ "$DRY_RUN" == true && "$UPGRADE" != true ]]; then
+    echo "ERROR: --dry-run only applies to --upgrade." >&2
+    exit 1
+fi
+if [[ "$UPGRADE" == true ]]; then
+    if [[ "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true ]]; then
+        echo "ERROR: --upgrade stays on the train and Python version in .env, so it takes" >&2
+        echo "       no -v / -p.  To change trains: ./setup.sh -v <train> --build --start --wait" >&2
+        echo "       (README: Upgrade Nautobot (major version))." >&2
+        exit 1
+    fi
+    # An upgrade is build + start + wait; see the "Patch upgrade" block.
+    DO_BUILD=true
+    DO_START=true
+    DO_WAIT=true
+fi
 
 # --wait without --start is meaningless; treat it as an alias for the pair.
 if [[ "$DO_WAIT" == true && "$DO_START" != true ]]; then
@@ -318,13 +478,38 @@ echo "[1/7] Loading configuration..."
 
 NAUTOBOT_UID=999
 NAUTOBOT_GID=999
+# Image for the short-lived helper containers (chown/chmod of bind mounts,
+# hashing).  Pinned, so they don't run whatever 'alpine:latest' is today.
+HELPER_IMAGE="${HELPER_IMAGE:-alpine:3.24}"
 
-# Compose project name — derived from directory name, same as Docker Compose.
+# Compose project name, resolved the way Compose (and reset.sh) does:
+# COMPOSE_PROJECT_NAME from the shell, else from .env, else the directory
+# name; lower-cased, invalid characters dropped.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(basename "$SCRIPT_DIR")"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(echo "$PROJECT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}"
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+if [[ -z "$PROJECT_NAME" && -r "${SCRIPT_DIR}/.env" ]]; then
+    PROJECT_NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "${SCRIPT_DIR}/.env" | tail -n 1 | tr -d "\"' \r")" || PROJECT_NAME=""
+fi
+PROJECT_NAME="$(echo "${PROJECT_NAME:-$PROJECT_DIR}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')"
 
 ENV_FILE="${SCRIPT_DIR}/.env"
+
+# Every compose call goes through run_compose, with the same files a plain
+# `docker compose` in this directory would use: docker-compose.yml plus a
+# docker-compose.override.yml (e.g. the production Caddy overlay) when one
+# exists.  Naming only the base file would recreate containers without
+# the overlay (port clash with Caddy, no memory limits).
+COMPOSE_FILES=( -f "${SCRIPT_DIR}/docker-compose.yml" )
+for f in docker-compose.override.yml docker-compose.override.yaml; do
+    if [[ -f "${SCRIPT_DIR}/${f}" ]]; then
+        COMPOSE_FILES+=( -f "${SCRIPT_DIR}/${f}" )
+        break
+    fi
+done
+run_compose() {
+    docker compose "${COMPOSE_FILES[@]}" "$@"
+}
 
 # Volume names — must match the keys in docker-compose.yml volumes section.
 # These are external volumes (external: true), so Compose uses the names as-is
@@ -372,7 +557,6 @@ MEDIA_SUBDIRS=(
 echo "  Project name:  $PROJECT_NAME"
 echo "  Script dir:    $SCRIPT_DIR"
 echo "  .env file:     $ENV_FILE"
-echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}"
 
 # ---------------------------------------------------------------------------
 # Helper: generate random strings
@@ -386,7 +570,7 @@ generate_alphanum() {
     local len="${1:-8}"
     # Read extra bytes to ensure we get enough alphanumeric chars after filtering.
     local result
-    result="$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'a-zA-Z0-9' | head -c "$len")" || true
+    result="$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'a-zA-Z0-9' | head -c "$len")" || true
     if [[ ${#result} -lt $len ]]; then
         echo "ERROR: Failed to generate ${len}-char alphanumeric string." >&2
         exit 1
@@ -401,11 +585,13 @@ generate_alphanum() {
 # failure — callers check for an empty result.
 sha512_crypt() {
     local pw="$1" h
-    if openssl passwd -6 "probe" >/dev/null 2>&1; then
-        h="$(openssl passwd -6 "$pw" 2>/dev/null)" || h=""
+    # The password goes in on stdin / by environment name, never on a
+    # command line (visible to every user in 'ps').
+    if printf 'probe\n' | openssl passwd -6 -stdin >/dev/null 2>&1; then
+        h="$(printf '%s\n' "$pw" | openssl passwd -6 -stdin 2>/dev/null)" || h=""
     else
-        h="$(docker run --rm -e PW="$pw" alpine sh -c \
-            'apk add --no-cache -q openssl >/dev/null 2>&1 && openssl passwd -6 "$PW"' 2>/dev/null)" || h=""
+        h="$(PW="$pw" docker run --rm -e PW "$HELPER_IMAGE" sh -c \
+            'apk add --no-cache -q openssl >/dev/null 2>&1 && printf "%s\n" "$PW" | openssl passwd -6 -stdin' 2>/dev/null)" || h=""
     fi
     [[ "$h" == \$6\$* ]] && printf '%s' "$h"
     # Always succeed: callers detect failure via the empty result, and a bare
@@ -529,6 +715,42 @@ set_env_var() {
     rm -f "${ENV_FILE}.bak"
 }
 
+# Entra ID SSO variables (README: Entra ID SSO).  Written empty — SSO stays
+# off until './setup.sh --with-sso' sets NAUTOBOT_SSO_BACKEND, and the AAD_*
+# values are tenant-specific, so there is nothing sensible to default.
+SSO_ENV_KEYS=(
+    NAUTOBOT_SSO_BACKEND
+    AAD_ROLES_GROUP_NAME AAD_SUPERUSER_GROUPS AAD_STAFF_GROUPS
+    AAD_OAUTH2_TENANT_ID AAD_OAUTH2_KEY AAD_OAUTH2_SECRET
+    AAD_SAML_SP_ENTITY_ID AAD_SAML_IDP_ENTITY_ID AAD_SAML_IDP_SSO_URL AAD_SAML_IDP_CERT
+)
+SSO_ENV_HEADER='# ---------------------------------------------------------------------------
+# Entra ID single sign-on (optional — README: Entra ID SSO; env.example)
+# NAUTOBOT_SSO_BACKEND: empty (off), oidc or saml — set it with
+# ./setup.sh --with-sso[=saml] / --without-sso.  Needs Nautobot 2.4.49+
+# or 3.3.1+.
+# ---------------------------------------------------------------------------'
+
+# Image tags that can carry a release Entra SSO supports (nautobot_config.py:
+# SSO_MIN_VERSIONS).  A floating train (2.4, 3.3...) resolves to its latest
+# patch, which is above the floor.  Unparseable tags pass: nautobot_config.py
+# checks the running version at startup either way.
+sso_version_supported() {
+    local ver="${1%%-*}" maj min pat
+    IFS=. read -r maj min pat _ <<< "$ver"
+    [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 0
+    pat="${pat%%[!0-9]*}"
+    if (( maj > 3 || (maj == 3 && min >= 4) )); then
+        return 0
+    elif (( maj == 3 && min == 3 )); then
+        [[ -z "$pat" ]] || (( pat >= 1 ))
+    elif (( maj == 2 && min == 4 )); then
+        [[ -z "$pat" ]] || (( pat >= 49 ))
+    else
+        return 1
+    fi
+}
+
 # Read a variable out of .env the way Compose's dotenv parser resolves it.
 # A naive `cut | tr -d '" '` disagrees with Compose on four spellings that
 # occur in real files — single quotes, a trailing CR from a CRLF-saved
@@ -554,6 +776,786 @@ env_value() {
     esac
     printf '%s' "$v"
 }
+
+# ---------------------------------------------------------------------------
+# Web TLS certificate helpers (./setup.sh --cert, and a check on every run)
+# ---------------------------------------------------------------------------
+# uWSGI serves HTTPS from two files bind-mounted from certs/: nautobot.crt
+# (your certificate, then the CA's intermediate certificates, PEM) and
+# nautobot.key (its private key, PEM, no passphrase).  It reads them once at
+# startup and exits if it cannot use them, which also takes the web UI down.
+# So --cert checks everything uWSGI needs before swapping files, accepts the
+# shapes CA-issued files commonly come in (PEM or DER, PKCS#7 bundles,
+# Windows line endings, RSA/EC, PKCS#1/PKCS#8 keys) and writes them out in
+# the one shape uWSGI wants.
+
+# Can the container user read this file?  Checked from inside a container
+# as UID/GID 999: the ground truth, also under Docker Desktop and SELinux.
+check_bind_file_readable() {
+    docker run --rm --user "${NAUTOBOT_UID}:${NAUTOBOT_GID}" \
+        -v "$1:/check:ro" \
+        "$HELPER_IMAGE" sh -c 'cat /check >/dev/null' &>/dev/null
+}
+
+# The same for a file inside a bind-mounted directory ($1 = host directory,
+# $2 = path below it).  Mounted as the directory, the way compose mounts it,
+# so a directory the container user cannot enter is caught too (mounting
+# the file alone would skip that).
+check_bind_dir_file_readable() {
+    docker run --rm --user "${NAUTOBOT_UID}:${NAUTOBOT_GID}" \
+        -v "$1:/check:ro" \
+        "$HELPER_IMAGE" sh -c 'cat "/check/$1" >/dev/null' sh "$2" &>/dev/null
+}
+
+# Keep only the PEM certificate blocks of a stream (drops bag attributes,
+# text dumps, keys and CR characters).
+UTF8_BOM="$(printf '\357\273\277')"
+pem_certs_only() {
+    LC_ALL=C sed "1s/^${UTF8_BOM}//" | tr -d '\r' \
+        | awk '{ gsub(/-----END CERTIFICATE-----/, "-----END CERTIFICATE-----\n"); print }' \
+        | awk '/-----BEGIN CERTIFICATE-----/ {p=1} p && NF {print} /-----END CERTIFICATE-----/ {p=0}'
+}
+
+# $1 (any common certificate encoding) -> $2 (PEM certificates).
+cert_to_pem() {
+    if grep -q -- '-----BEGIN CERTIFICATE-----' "$1" 2>/dev/null; then
+        pem_certs_only < "$1" > "$2"
+    elif grep -q -- '-----BEGIN PKCS7-----' "$1" 2>/dev/null; then
+        openssl pkcs7 -in "$1" -print_certs 2>/dev/null | pem_certs_only > "$2"
+    elif openssl x509 -inform DER -in "$1" -out "$2" 2>/dev/null; then
+        :
+    else
+        openssl pkcs7 -inform DER -in "$1" -print_certs 2>/dev/null | pem_certs_only > "$2" || true
+    fi
+    [[ -s "$2" ]]
+}
+
+# $1 -> $2 (unencrypted PEM key).  0 ok, 2 passphrase-protected, 3 not a
+# key (a certificate or a certificate request), 1 unreadable.
+key_to_pem() {
+    if LC_ALL=C grep -qE -- "^(${UTF8_BOM})?(-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED)" "$1" 2>/dev/null; then
+        return 2
+    fi
+    if grep -q -- 'PRIVATE KEY-----' "$1" 2>/dev/null; then
+        # PEM text: drop a byte-order mark and Windows line endings first.
+        LC_ALL=C sed "1s/^${UTF8_BOM}//" "$1" | tr -d '\r' > "$2.in"
+        openssl pkey -in "$2.in" -passin pass: -out "$2" 2>/dev/null && { rm -f "$2.in"; return 0; }
+        rm -f "$2.in"
+        return 1
+    fi
+    if grep -qE -- '-----BEGIN (CERTIFICATE|TRUSTED CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST)-----' "$1" 2>/dev/null; then
+        return 3
+    fi
+    openssl pkey -inform DER -in "$1" -passin pass: -out "$2" 2>/dev/null && return 0
+    # Binary (DER) key that is passphrase-protected (PKCS#8 encryption).
+    openssl asn1parse -inform DER -in "$1" 2>/dev/null | grep -qiE 'PBES2|pbeWith|pkcs5' && return 2
+    return 1
+}
+
+cert_subject() { openssl x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject= *//'; }
+cert_issuer()  { openssl x509 -in "$1" -noout -issuer 2>/dev/null | sed 's/^issuer= *//'; }
+# DNS:/IP Address: entries of the Subject Alternative Name, one per line.
+cert_sans() {
+    openssl x509 -in "$1" -noout -text 2>/dev/null \
+        | awk '/X509v3 Subject Alternative Name/ {getline; print; exit}' \
+        | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -E '^(DNS|IP Address):' || true
+}
+# Does a SAN entry ($2, e.g. "DNS:*.example.com") cover host $1?
+san_covers() {
+    local host name
+    host="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$2" in
+        "IP Address:"*) [[ "${2#IP Address:}" == "$host" ]] ;;
+        DNS:*)
+            name="$(printf '%s' "${2#DNS:}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$name" == \*.* ]]; then
+                [[ "$host" == *."${name#\*.}" && "${host%."${name#\*.}"}" != *.* ]]
+            else
+                [[ "$name" == "$host" ]]
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# The image the nautobot container runs (or, before the first start, its
+# cached base image); empty if neither is here.
+cert_check_image() {
+    local img t
+    img="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    if [[ -z "$img" ]]; then
+        t="$(env_value NAUTOBOT_VERSION)"
+        if [[ -n "$t" ]] && docker image inspect "networktocode/nautobot:${t}" &>/dev/null; then
+            img="networktocode/nautobot:${t}"
+        fi
+    fi
+    printf '%s' "$img"
+}
+
+# Load the pair with the TLS library inside the Nautobot image — the one
+# uWSGI uses — which also enforces its security level (e.g. it rejects RSA
+# keys under 2048 bits, and the 2.4 image SHA-1 signatures) where the
+# host's openssl may not.  0 loads, 1 rejected (reason printed), 2 no image
+# here to test with, 4 could not test (Docker error; NOTE printed).
+cert_load_check() {
+    local img out
+    img="$(cert_check_image)"
+    [[ -n "$img" ]] || return 2
+    if out="$(docker run --rm --network none --user 0 --entrypoint python \
+            -v "$1:/c/crt:ro" -v "$2:/c/key:ro" "$img" -c '
+import ssl, sys
+try:
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("/c/crt", "/c/key")
+except ssl.SSLError as e:
+    print("TLS-REJECTED:", e)
+    sys.exit(1)' 2>&1)"; then
+        echo "  OK    Nautobot's TLS library loads the pair"
+        return 0
+    fi
+    if [[ "$out" != *TLS-REJECTED:* ]]; then
+        echo "  NOTE  could not test the pair with Nautobot's TLS library (Docker said:"
+        echo "          $(printf '%s' "$out" | tail -1))"
+        return 4
+    fi
+    out="${out#*TLS-REJECTED: }"
+    echo "  FAIL  Nautobot's TLS library (what uWSGI uses) rejects the pair:"
+    echo "          ${out}"
+    case "$out" in
+        *"PEM lib"*|*"no start line"*)
+            echo "        The files are not in the plain PEM layout uWSGI reads (e.g. binary DER,"
+            echo "        or two certificates run together).  './setup.sh --cert' with no files"
+            echo "        rewrites them." ;;
+        *KEY_TOO_SMALL*|*"key too small"*)
+            echo "        The key is too short: RSA needs at least 2048 bits.  Create a new key"
+            echo "        and request (CSR) and have the certificate re-issued." ;;
+        *MD_TOO_WEAK*|*"md too weak"*)
+            echo "        The certificate is signed with an outdated algorithm (e.g. SHA-1);"
+            echo "        ask the CA to re-issue it with SHA-256." ;;
+    esac
+    return 1
+}
+
+# cert_check CERT KEY CHAIN OUTDIR [ro]: check a pair and write the version uWSGI
+# wants to OUTDIR/nautobot.crt (leaf first, then the intermediates) and
+# OUTDIR/nautobot.key.  CHAIN may be empty.  Prints what it finds; returns
+# non-zero if uWSGI could not serve the pair.
+cert_check() {
+    local crt="$1" key="$2" chain="$3" out="$4" ro="${5:-}" work="$4/work"
+    local n i leaf="" rc f sub iss cur next url sans host hosts covered steps root
+    mkdir -p "$work"
+
+    # Certificate(s)
+    if [[ ! -f "$crt" ]]; then
+        echo "  FAIL  certificate: ${crt} is not a file."; return 1
+    fi
+    if ! cert_to_pem "$crt" "$work/in.pem"; then
+        if grep -q -- 'PRIVATE KEY-----' "$crt" 2>/dev/null; then
+            echo "  FAIL  ${crt} holds a private key, not a certificate — are the two files swapped?"
+        elif grep -q -- '-----BEGIN TRUSTED CERTIFICATE-----' "$crt" 2>/dev/null; then
+            echo "  FAIL  ${crt} is in OpenSSL's 'trusted certificate' layout.  Convert it first:"
+            echo "          openssl x509 -in ${crt} -out plain.crt"
+        else
+            echo "  FAIL  ${crt} is not a certificate openssl can read (PEM, DER or PKCS#7)."
+            echo "        A .pfx / .p12 bundle holds both halves; extract them with:"
+            echo "          openssl pkcs12 -in bundle.pfx -nodes -out bundle.pem   (asks for its password)"
+            echo "          ./setup.sh --cert bundle.pem bundle.pem"
+        fi
+        return 1
+    fi
+    if [[ -n "$chain" ]]; then
+        if ! cert_to_pem "$chain" "$work/chain.pem"; then
+            echo "  FAIL  --cert-chain ${chain} holds no certificate openssl can read."; return 1
+        fi
+        cat "$work/chain.pem" >> "$work/in.pem"
+    fi
+    n="$(awk -v d="$work" '/-----BEGIN CERTIFICATE-----/ {n++; f=sprintf("%s/c%d.pem", d, n)} f {print > f} /-----END CERTIFICATE-----/ {close(f); f=""} END {print n+0}' "$work/in.pem")"
+    for (( i = 1; i <= n; i++ )); do
+        if ! openssl x509 -in "$work/c$i.pem" -noout 2>/dev/null; then
+            echo "  FAIL  certificate #$i in the file is damaged (openssl cannot parse it)."; return 1
+        fi
+    done
+
+    # Private key
+    key_to_pem "$key" "$out/nautobot.key" && rc=0 || rc=$?
+    case "$rc" in
+        0) ;;
+        2) echo "  FAIL  ${key} is protected by a passphrase, which uWSGI cannot type at startup."
+           echo "        Write an unprotected copy (openssl asks for the passphrase), then use that:"
+           echo "          openssl pkey -in ${key} -out nautobot-nopass.key"
+           return 1 ;;
+        3) echo "  FAIL  ${key} is a certificate or a certificate request (CSR), not a private key."
+           echo "        The key is the file created together with the CSR; the CA never sees it."
+           return 1 ;;
+        *) echo "  FAIL  ${key} is not a private key openssl can read (missing, empty or damaged)."
+           return 1 ;;
+    esac
+    openssl pkey -in "$out/nautobot.key" -pubout -out "$work/key.pub" 2>/dev/null
+
+    # Which certificate belongs to this key: that one goes first.
+    for (( i = 1; i <= n; i++ )); do
+        openssl x509 -in "$work/c$i.pem" -noout -pubkey > "$work/c$i.pub" 2>/dev/null || true
+        if cmp -s "$work/c$i.pub" "$work/key.pub"; then leaf="$i"; break; fi
+    done
+    if [[ -z "$leaf" ]]; then
+        echo "  FAIL  the key does not belong to the certificate (they come from different requests)."
+        echo "        Certificate: $(cert_subject "$work/c1.pem")"
+        return 1
+    fi
+    cp "$work/c$leaf.pem" "$out/nautobot.crt"
+    for (( i = 1; i <= n; i++ )); do
+        [[ "$i" == "$leaf" ]] || cat "$work/c$i.pem" >> "$out/nautobot.crt"
+    done
+    if [[ "$leaf" != 1 ]]; then
+        if [[ -n "$ro" ]]; then
+            echo "  FAIL  your certificate is not first in the file; uWSGI needs it first."
+            echo "        './setup.sh --cert' (no files) rewrites the file in the right order."
+            return 1
+        else
+            echo "  NOTE  your certificate was not first in the file; it is put first."
+        fi
+    fi
+    echo "  OK    key matches the certificate: $(cert_subject "$work/c$leaf.pem")"
+    echo "        issued by $(cert_issuer "$work/c$leaf.pem")"
+
+    # Validity dates
+    if ! openssl x509 -in "$work/c$leaf.pem" -noout -checkend 0 >/dev/null 2>&1; then
+        f="$(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
+        if [[ -n "$ro" || "${CERT_ALLOW_EXPIRED:-}" == true ]]; then
+            # uWSGI still starts with it; browsers reject it.
+            echo "  WARN  the certificate expired: ${f}.  Nautobot starts, but browsers"
+            echo "        and API clients reject it: install a renewed one."
+        else
+            echo "  FAIL  the certificate expired: ${f}.  Get it renewed by your CA."
+            return 1
+        fi
+    elif ! openssl x509 -in "$work/c$leaf.pem" -noout -checkend 2592000 >/dev/null 2>&1; then
+        echo "  WARN  the certificate expires within 30 days: $(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
+    else
+        echo "  OK    valid until $(openssl x509 -in "$work/c$leaf.pem" -noout -enddate | sed 's/notAfter=//')"
+    fi
+
+    # Chain: browsers need every intermediate between your certificate and
+    # the root they trust; the root itself is optional.
+    sub="$(cert_subject "$work/c$leaf.pem")"
+    iss="$(cert_issuer "$work/c$leaf.pem")"
+    if [[ "$sub" == "$iss" ]]; then
+        echo "  WARN  the certificate is self-signed: browsers will warn unless it is"
+        echo "        imported as trusted on every client."
+    else
+        awk '/-----BEGIN CERTIFICATE-----/ {n++} n > 1 {print}' "$out/nautobot.crt" > "$work/rest.pem"
+        if [[ -s "$work/rest.pem" ]]; then
+            openssl verify -untrusted "$work/rest.pem" "$work/c$leaf.pem" >/dev/null 2>&1 && rc=0 || rc=1
+        else
+            openssl verify "$work/c$leaf.pem" >/dev/null 2>&1 && rc=0 || rc=1
+        fi
+        if [[ "$rc" == 0 ]]; then
+            echo "  OK    chain complete: verifies against this host's trusted CAs"
+        else
+            # Walk up through the certificates in the file.
+            cur="$work/c$leaf.pem"
+            steps=0
+            root=false
+            while (( steps++ < n )); do     # bounded: CAs can cross-sign each other
+                iss="$(cert_issuer "$cur")"
+                [[ "$iss" == "$(cert_subject "$cur")" ]] && { root=true; break; }
+                next=""
+                for (( i = 1; i <= n; i++ )); do
+                    [[ "$work/c$i.pem" != "$cur" && "$(cert_subject "$work/c$i.pem")" == "$iss" ]] && { next="$work/c$i.pem"; break; }
+                done
+                [[ -n "$next" ]] || break
+                cur="$next"
+            done
+            if [[ "$root" == false && "$cur" == "$work/c$leaf.pem" ]]; then
+                url="$(openssl x509 -in "$cur" -noout -text 2>/dev/null | sed -n 's/.*CA Issuers - URI:[[:space:]]*//p' | head -1)"
+                echo "  WARN  the file has only your certificate, not the CA certificate that issued it:"
+                echo "          ${iss}"
+                echo "        Clients other than browsers (scripts, API clients, other servers)"
+                echo "        will then fail with \"unable to get local issuer certificate\".  Get the"
+                echo "        CA's intermediate certificate (your CA's download page${url:+, or ${url}})"
+                echo "        and add it:  ./setup.sh --cert CERT KEY --cert-chain intermediate.crt"
+                echo "        (Only skip this if that CA is itself a root your clients trust.)"
+            elif [[ "$root" == false ]]; then
+                echo "  OK    chain includes the CA certificate(s); it ends below the root:"
+                echo "          ${iss}"
+                echo "        That is normal when the root is your organisation's (or a public) root"
+                echo "        CA that clients already trust — this host just doesn't."
+            else
+                echo "  OK    chain complete up to a root in the file (not trusted by this host —"
+                echo "        normal for a private / enterprise CA your clients trust)"
+            fi
+        fi
+    fi
+
+    # Names: the address users browse to must be in the certificate.
+    sans="$(cert_sans "$work/c$leaf.pem")"
+    if [[ -z "$sans" ]]; then
+        echo "  WARN  the certificate lists no Subject Alternative Names; browsers ignore the"
+        echo "        Common Name and will reject it.  Ask the CA to include the DNS names."
+    else
+        echo "  OK    names in the certificate: $(printf '%s' "$sans" | sed 's/^DNS://; s/^IP Address:/IP /' | paste -sd, - | sed 's/,/, /g')"
+        hosts="$(env_value NAUTOBOT_ALLOWED_HOSTS | tr ', ' '\n\n' | grep -v '^$' || true)"
+        while IFS= read -r host; do
+            [[ -z "$host" || "$host" == '*' || "$host" == .* || "$host" == localhost || "$host" == 127.0.0.1 ]] && continue
+            [[ "$host" == *:* || "$host" == \[* ]] && continue     # IPv6: not compared
+            covered=false
+            while IFS= read -r f; do
+                san_covers "$host" "$f" && { covered=true; break; }
+            done <<< "$sans"
+            [[ "$covered" == true ]] || echo "  WARN  NAUTOBOT_ALLOWED_HOSTS has '${host}', which the certificate does not cover."
+        done <<< "$hosts"
+        if [[ "$(env_value NAUTOBOT_ALLOWED_HOSTS)" == '*' ]]; then
+            echo "        NAUTOBOT_ALLOWED_HOSTS is '*': browse to one of the names above."
+        fi
+    fi
+    rm -rf "$work"
+    return 0
+}
+
+# Ownership: host user can edit; container GID (999) can read the keys via
+# group (keys 640, certificates 644).  Helper container, so no sudo.
+fix_cert_perms() {
+    docker run --rm \
+        -v "${CERTS_HOST_DIR}:/certs" \
+        "$HELPER_IMAGE" sh -c "
+            chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /certs
+            chmod 750 /certs
+            for f in /certs/*.crt /certs/*.crt.previous; do [ -f \"\$f\" ] && chmod 644 \"\$f\"; done
+            for f in /certs/*.key /certs/*.key.previous; do [ -f \"\$f\" ] && chmod 640 \"\$f\"; done
+            true
+        "
+}
+
+# ---------------------------------------------------------------------------
+# --cert: check, install and apply the web certificate, then exit
+# ---------------------------------------------------------------------------
+if [[ "$CERT_MODE" == true ]]; then
+    echo ""
+    echo "Web TLS certificate (--cert)..."
+    for tool in docker openssl; do
+        command -v "$tool" &>/dev/null || { echo "ERROR: --cert needs ${tool} in PATH." >&2; exit 1; }
+    done
+    if ! docker info &>/dev/null; then
+        echo "ERROR: cannot connect to the Docker daemon (needed to set the files' permissions)." >&2
+        exit 1
+    fi
+    if [[ -z "$CERT_SRC" ]]; then
+        CERT_SRC="$CERT_FILE"
+        CERT_KEY_SRC="$CERT_KEY"
+        echo "  Checking the pair already in certs/ ..."
+    else
+        echo "  Checking ${CERT_SRC} and ${CERT_KEY_SRC} ..."
+    fi
+    mkdir -p "$CERTS_HOST_DIR"
+    if [[ ! -w "$CERTS_HOST_DIR" ]]; then
+        echo "ERROR: ${CERTS_HOST_DIR} is not writable by $(id -un) ($(ls -ld "$CERTS_HOST_DIR"))." >&2
+        echo "       It was probably created by a run as root.  Fix with:" >&2
+        echo "         sudo chown -R $(id -un) '${CERTS_HOST_DIR}'" >&2
+        echo "       then re-run.  Nothing was changed." >&2
+        exit 1
+    fi
+    # Stage inside certs/ (same filesystem for the final mv; a path Docker
+    # Desktop shares), private to this user: it holds the unencrypted key.
+    CERT_UMASK="$(umask)"
+    umask 077
+    CERT_STAGE="$(mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX")"
+    trap 'rm -rf "$CERT_STAGE"' EXIT
+    # Going back to the replaced pair is allowed even if it has expired.
+    CERT_ALLOW_EXPIRED=false
+    [[ "$CERT_SRC" -ef "${CERT_FILE}.previous" ]] && CERT_ALLOW_EXPIRED=true
+    if ! cert_check "$CERT_SRC" "$CERT_KEY_SRC" "$CERT_CHAIN_SRC" "$CERT_STAGE"; then
+        echo "" >&2
+        echo "ERROR: the pair was not installed (see FAIL above); nothing was changed." >&2
+        exit 1
+    fi
+    cert_load_check "$CERT_STAGE/nautobot.crt" "$CERT_STAGE/nautobot.key" && rc=0 || rc=$?
+    if [[ "$rc" == 1 ]]; then
+        echo "" >&2
+        echo "ERROR: the pair was not installed (see FAIL above); nothing was changed." >&2
+        exit 1
+    elif [[ "$rc" == 2 ]]; then
+        echo "  NOTE  no Nautobot image here yet to test the pair with; it is loaded when"
+        echo "        Nautobot first starts."
+    fi
+
+    # Recreating nautobot (below) also deploys anything pending for it.  A
+    # rebuilt image not yet running is a version change: leave that to
+    # --upgrade, with its backup, rather than slip it in with a certificate.
+    # A stopped stack is left stopped (and needs none of this).
+    CERT_LIVE=true
+    if [[ -z "$(run_compose ps -q 2>/dev/null || true)" || -z "$(run_compose ps -a -q nautobot 2>/dev/null || true)" ]]; then
+        CERT_LIVE=false
+    fi
+    CERT_RUN_ID="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    CERT_REF="$(docker inspect -f '{{.Config.Image}}' nautobot 2>/dev/null || true)"
+    if [[ "$CERT_LIVE" == true && -n "$CERT_RUN_ID" && -n "$CERT_REF" ]]; then
+        CERT_NEW_ID="$(docker image inspect -f '{{.Id}}' "$CERT_REF" 2>/dev/null || true)"
+        if [[ -n "$CERT_NEW_ID" && "$CERT_NEW_ID" != "$CERT_RUN_ID" ]]; then
+            echo "ERROR: a rebuilt Nautobot image (${CERT_REF}) is built but not running yet." >&2
+            echo "       Restarting nautobot for the certificate would deploy it as well.  Deploy" >&2
+            echo "       it first (./setup.sh --upgrade, or docker compose up -d), then re-run" >&2
+            echo "       --cert.  Nothing was changed." >&2
+            exit 1
+        fi
+    fi
+
+    # Install.  A directory Docker made at a missing mount source is
+    # removed (it is empty).  The pair being replaced is kept as *.previous
+    # — unless it is the same certificate (e.g. re-run to add the chain),
+    # so the previous *working* pair is not lost.
+    for f in "$CERT_FILE" "$CERT_KEY"; do
+        if [[ -d "$f" ]] && ! rmdir "$f" 2>/dev/null; then
+            echo "ERROR: ${f} is a directory (Docker creates one when the stack starts before" >&2
+            echo "       setup.sh) and could not be removed.  Remove it, then re-run." >&2
+            exit 1
+        fi
+    done
+    cert_fp() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//'; }
+    if [[ -s "$CERT_FILE" && -s "$CERT_KEY" ]] \
+       && [[ "$(cert_fp "$CERT_FILE")" != "$(cert_fp "$CERT_STAGE/nautobot.crt")" ]]; then
+        if ! { cp "$CERT_FILE" "${CERT_FILE}.previous" && cp "$CERT_KEY" "${CERT_KEY}.previous"; }; then
+            echo "ERROR: could not keep the current pair as *.previous; nothing was changed." >&2
+            exit 1
+        fi
+        echo "  Previous pair kept as certs/nautobot.crt.previous and certs/nautobot.key.previous"
+    fi
+    if ! { mv -f "$CERT_STAGE/nautobot.crt" "$CERT_FILE" && mv -f "$CERT_STAGE/nautobot.key" "$CERT_KEY"; }; then
+        echo "ERROR: could not write certs/nautobot.crt / nautobot.key ($(ls -l "$CERTS_HOST_DIR" | tail -n +2 | tr '\n' ';'))." >&2
+        exit 1
+    fi
+    umask "$CERT_UMASK"
+    CERT_GO_BACK=""
+    [[ -s "${CERT_FILE}.previous" ]] && CERT_GO_BACK="./setup.sh --cert certs/nautobot.crt.previous certs/nautobot.key.previous"
+    if fix_cert_perms && check_bind_file_readable "$CERT_KEY" && check_bind_file_readable "$CERT_FILE"; then
+        echo "  Installed certs/nautobot.crt and certs/nautobot.key (readable by the container user)"
+    else
+        echo "ERROR: the new files are in place, but the container user (UID ${NAUTOBOT_UID}) cannot" >&2
+        echo "       read them: $(ls -l "$CERT_KEY")" >&2
+        echo "       On SELinux-enforcing hosts: sudo chcon -Rt container_file_t '${CERTS_HOST_DIR}'" >&2
+        echo "       Then re-run: ./setup.sh --cert" >&2
+        exit 1
+    fi
+
+    # Apply: uWSGI reads the files once at startup, and the file bind
+    # mounts follow the replaced files only into a new container — so
+    # recreate nautobot alone.  No rebuild: nothing about certificates is in
+    # the image.
+    if [[ "$CERT_LIVE" == false ]]; then
+        if [[ "$(docker inspect --format '{{.State.Running}}' nautobot 2>/dev/null || true)" == true ]]; then
+            echo "" >&2
+            echo "WARNING: the files are installed, but the running 'nautobot' container is not" >&2
+            echo "         part of this compose project (or 'docker compose ps' failed), so it was" >&2
+            echo "         not restarted and still serves the old certificate.  Recreate it the" >&2
+            echo "         way it was started, e.g.: docker compose up -d --force-recreate --no-deps nautobot" >&2
+            exit 1
+        fi
+        echo ""
+        echo "Done.  The stack is not running; Nautobot serves the certificate when it starts."
+        exit 0
+    fi
+    echo ""
+    echo "Restarting the nautobot container with the new certificate..."
+    if ! run_compose up -d --force-recreate --no-deps nautobot; then
+        echo "ERROR: could not restart nautobot (see above).${CERT_GO_BACK:+  To go back: ${CERT_GO_BACK}}" >&2
+        exit 1
+    fi
+    if [[ ${#COMPOSE_FILES[@]} -gt 2 ]]; then
+        echo ""
+        echo "Done.  docker-compose.override.yml is in use: if it puts a proxy such as"
+        echo "Caddy in front, browsers see the proxy's certificate, not this one."
+        exit 0
+    fi
+    # Confirm port 443 serves the new certificate (Nautobot first runs its
+    # startup checks, which can take a few minutes).  Stop early if the
+    # container is crash-looping.
+    CERT_WANT="$(cert_fp "$CERT_FILE")"
+    echo "  Waiting for https://localhost/ to serve it (up to 5 minutes)..."
+    CERT_DEADLINE=$(( $(date +%s) + 300 ))
+    CERT_GOT=""
+    CERT_STATE=""
+    while (( $(date +%s) < CERT_DEADLINE )); do
+        CERT_GOT="$(openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null \
+            | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//' || true)"
+        [[ "$CERT_GOT" == "$CERT_WANT" ]] && break
+        CERT_STATE="$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' nautobot 2>/dev/null || true)"
+        case "$CERT_STATE" in
+            running\ 0|"") ;;
+            *) break ;;      # restarting, exited, or restarted at least once
+        esac
+        sleep 5
+    done
+    if [[ "$CERT_GOT" == "$CERT_WANT" ]]; then
+        echo "  OK    port 443 serves the new certificate."
+        echo ""
+        echo "Done.  Browse to https://<a name in the certificate>/"
+        exit 0
+    fi
+    if [[ -n "$CERT_STATE" && "$CERT_STATE" != "running 0" ]]; then
+        echo "ERROR: the nautobot container is not staying up (${CERT_STATE% *}, restarts: ${CERT_STATE##* }).  Recent log lines:" >&2
+    else
+        echo "ERROR: port 443 does not serve the new certificate after 5 minutes.  Recent log lines:" >&2
+    fi
+    run_compose logs --tail 200 nautobot 2>&1 | grep -iE 'ssl|cert|key|error' | tail -15 >&2 || true
+    [[ -n "$CERT_GO_BACK" ]] && echo "  To go back to the previous pair:  ${CERT_GO_BACK}" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Version selection
+# ---------------------------------------------------------------------------
+# -v / -p win.  Otherwise an existing install keeps the image tag already in
+# .env, so a run that only adds a profile (or turns on SSO) never moves the
+# stack to another train; the 3.3 default applies to a new install.
+ENV_PIN="$(env_value NAUTOBOT_VERSION)"
+if [[ -n "$ENV_PIN" && "$VERSION_EXPLICIT" != true ]]; then
+    if [[ "$ENV_PIN" == *-py* ]]; then
+        NAUTOBOT_VERSION="${ENV_PIN%%-py*}"
+        [[ "$PYTHON_EXPLICIT" == true ]] || PYTHON_VERSION="${ENV_PIN##*-py}"
+    else
+        NAUTOBOT_VERSION="$ENV_PIN"
+    fi
+    if [[ "$ENV_PIN" != *-py* && "$PYTHON_EXPLICIT" != true ]]; then
+        NAUTOBOT_IMAGE_TAG="$ENV_PIN"
+    else
+        NAUTOBOT_IMAGE_TAG="${NAUTOBOT_VERSION}-py${PYTHON_VERSION}"
+    fi
+    echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (from .env; -v changes it)"
+else
+    echo "  Image tag:     networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}"
+fi
+# What [4/7] writes to .env.  The same as the image tag, except that a patch
+# upgrade of a floating train keeps the floating pin (see below).
+PIN_TAG="$NAUTOBOT_IMAGE_TAG"
+
+# "3.3.1-py3.12" -> "3.3-py3.12": the train an image tag belongs to (a tag
+# without -py, from an old hand-edited .env, gets this run's Python).
+tag_train() {
+    local v="${1%%-py*}" maj min py="-py${PYTHON_VERSION}"
+    [[ "$1" == *-py* ]] && py="-py${1##*-py}"
+    IFS=. read -r maj min _ <<< "$v"
+    printf '%s.%s%s' "$maj" "${min:-}" "$py"
+}
+
+# The Nautobot version the running container reports ("" if unknown).
+running_nautobot_version() {
+    local out v
+    out="$(docker exec nautobot nautobot-server version 2>/dev/null || true)"
+    v="$(printf '%s\n' "$out" | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1)"
+    [[ -n "$v" ]] || v="$(printf '%s\n' "$out" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true)"
+    v="${v%%[!0-9.]*}"                    # 3.3.0b2 -> 3.3.0
+    printf '%s' "$v"
+}
+
+# ---------------------------------------------------------------------------
+# Patch upgrade (--upgrade[=X.Y.Z]) — resolve and check; nothing written yet
+# ---------------------------------------------------------------------------
+# Order of the whole upgrade: these checks and the plan; the SSO and Docker
+# Hub checks below, against the exact target; tag the running images for
+# rollback; the usual [3/7]-[7/7]; pull db/redis and build with --pull,
+# all while the old stack keeps serving; stop Nautobot and the Celery
+# workers; ./backup.sh of the now quiet database (nothing is lost between
+# backup and cutover); start Nautobot alone, so the migrations run once
+# while no old worker touches the new schema; wait for healthy; start the
+# rest; check the running version.  Until Nautobot is started on the new
+# image, any failure undoes the run (see upgrade_on_exit).
+UP_PHASE=""        # undo (old stack intact) -> migrating -> done
+UP_APPS_STOPPED=false
+UP_IMAGE_REFS=()
+if [[ "$UPGRADE" == true ]]; then
+    up_refuse() {
+        echo "ERROR: $1" >&2
+        shift
+        local line
+        for line in "$@"; do echo "       $line" >&2; done
+        echo "       Nothing was changed." >&2
+        exit 1
+    }
+    echo ""
+    echo "Patch upgrade (--upgrade): checking the running stack..."
+    [[ -f "$ENV_FILE" ]] || up_refuse "--upgrade needs an existing install (no .env here)." \
+        "For a new install: ./setup.sh --build --start --wait"
+    if ! command -v docker &>/dev/null || ! command -v curl &>/dev/null; then
+        up_refuse "--upgrade needs docker and curl in PATH."
+    fi
+    if [[ ! "$ENV_PIN" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?-py([0-9]+\.[0-9]+)$ ]]; then
+        up_refuse "NAUTOBOT_VERSION in .env is '${ENV_PIN}'; --upgrade expects a train or patch" \
+            "tag such as 3.3-py3.12 or 3.3.1-py3.12."
+    fi
+    UP_TRAIN="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    UP_PINNED_PATCH="${BASH_REMATCH[4]}"            # empty = floating train
+    UP_PY="${BASH_REMATCH[5]}"
+    # All of them: stopped workers can mean an earlier upgrade did not
+    # finish, and then "the running version" is not the pre-upgrade one.
+    for c in nautobot nautobot-celery-worker nautobot-celery-beat nautobot-db; do
+        if ! docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true; then
+            up_refuse "container '${c}' is not running.  --upgrade backs up and upgrades a running" \
+                "stack.  If an earlier --upgrade stopped part way, finish it (docker compose up -d)" \
+                "or roll it back with the steps it printed; otherwise start the stack first."
+        fi
+    done
+    # A PostgreSQL major change pending in docker-compose.yml would be
+    # applied when db is recreated, and a new major cannot open the old
+    # data directory.
+    UP_PG_RUNNING="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' nautobot-db 2>/dev/null | sed -n 's/^PG_MAJOR=//p' | head -1)"
+    UP_PG_COMPOSE=""
+    for f in "${SCRIPT_DIR}/docker-compose.yml" "${SCRIPT_DIR}/docker-compose.override.yml" "${SCRIPT_DIR}/docker-compose.override.yaml"; do
+        [[ -f "$f" ]] || continue
+        v="$(sed -n 's/^[[:space:]]*image:[[:space:]]*postgres:\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
+        [[ -n "$v" ]] && UP_PG_COMPOSE="$v"      # the override wins, as in Compose
+    done
+    if [[ -n "$UP_PG_RUNNING" && -n "$UP_PG_COMPOSE" && "$UP_PG_RUNNING" != "$UP_PG_COMPOSE" ]]; then
+        up_refuse "the database runs PostgreSQL ${UP_PG_RUNNING}, but docker-compose.yml now uses ${UP_PG_COMPOSE}." \
+            "That is a major-version change, which needs a dump and restore first:" \
+            "README: Upgrade PostgreSQL (major version)."
+    fi
+    UP_FROM="$(running_nautobot_version)"
+    if [[ ! "$UP_FROM" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        up_refuse "could not read the running Nautobot version" \
+            "(docker exec nautobot nautobot-server version)."
+    fi
+    UP_FROM_TRAIN="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+    UP_FROM_PATCH="${BASH_REMATCH[3]}"
+    if [[ "$UP_FROM_TRAIN" != "$UP_TRAIN" ]]; then
+        up_refuse "Nautobot ${UP_FROM} is running, but .env selects the ${UP_TRAIN} train" \
+            "(NAUTOBOT_VERSION=${ENV_PIN}).  --upgrade only moves within a train.  If .env" \
+            "was changed on purpose, see README: Upgrade Nautobot (major version); if not," \
+            "set NAUTOBOT_VERSION=${UP_FROM_TRAIN}-py${UP_PY} in .env and re-run."
+    fi
+
+    # Latest patch of the train, from Docker Hub's tag list (newest first,
+    # so the latest is on the first page even for long-lived trains).  Only
+    # X.Y.Z-pyP tags count: no pre-releases.
+    UP_TRAIN_RE="${UP_TRAIN//./\\.}"
+    UP_PY_RE="${UP_PY//./\\.}"
+    UP_LATEST_PATCH="$(curl -fsS --max-time 30 \
+        "https://hub.docker.com/v2/repositories/networktocode/nautobot/tags?page_size=100&ordering=last_updated&name=${UP_TRAIN}." 2>/dev/null \
+        | grep -oE "\"name\": *\"${UP_TRAIN_RE}\.[0-9]+-py${UP_PY_RE}\"" \
+        | sed -E "s/.*\"${UP_TRAIN_RE}\.([0-9]+)-py.*/\1/" | sort -n | tail -1 || true)"
+
+    if [[ -n "$UPGRADE_TARGET" ]]; then
+        if [[ "${UPGRADE_TARGET%.*}" != "$UP_TRAIN" ]]; then
+            up_refuse "--upgrade=${UPGRADE_TARGET} is not on the running ${UP_TRAIN} train (Nautobot ${UP_FROM})." \
+                "--upgrade applies patch releases only; for a minor or major move see" \
+                "README: Upgrade Nautobot (major version)."
+        fi
+        UP_TO_PATCH="${UPGRADE_TARGET##*.}"
+    elif [[ -n "$UP_LATEST_PATCH" ]]; then
+        UP_TO_PATCH="$UP_LATEST_PATCH"
+    else
+        up_refuse "could not look up the latest ${UP_TRAIN} release on Docker Hub." \
+            "Name the target instead, e.g. --upgrade=${UP_TRAIN}.<patch>"
+    fi
+    UP_TO="${UP_TRAIN}.${UP_TO_PATCH}"
+    if (( 10#$UP_TO_PATCH < 10#$UP_FROM_PATCH )); then
+        up_refuse "${UP_TO} is older than the running ${UP_FROM}; --upgrade never downgrades." \
+            "To go back after an upgrade, use the rollback steps it printed" \
+            "(README: Upgrade Nautobot (patch release))."
+    fi
+
+    # .env keeps its pin style: a floating train stays floating when the
+    # target is its latest patch (the --pull build fetches exactly that);
+    # an exact pin, or an older target, is written as the exact tag.
+    if [[ -z "$UP_PINNED_PATCH" && "$UP_TO_PATCH" == "$UP_LATEST_PATCH" ]]; then
+        PIN_TAG="${UP_TRAIN}-py${UP_PY}"
+    else
+        PIN_TAG="${UP_TO}-py${UP_PY}"
+        if [[ -z "$UP_PINNED_PATCH" && -z "$UP_LATEST_PATCH" ]]; then
+            echo "  NOTE: Docker Hub's tag list was unavailable, so it is unknown whether"
+            echo "        ${UP_TO} is the latest ${UP_TRAIN} release; .env pins it exactly."
+        fi
+    fi
+    # The checks below (SSO floor, Docker Hub) judge the exact release.
+    NAUTOBOT_VERSION="$UP_TO"
+    PYTHON_VERSION="$UP_PY"
+    NAUTOBOT_IMAGE_TAG="${UP_TO}-py${UP_PY}"
+
+    UP_FREE_KB="$(df -Pk "$SCRIPT_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    echo ""
+    echo "  Upgrade plan:"
+    echo "    Nautobot     ${UP_FROM} -> ${UP_TO}   (.env: NAUTOBOT_VERSION=${PIN_TAG})"
+    if [[ "$UP_TO" == "$UP_FROM" ]]; then
+        echo "                 already on ${UP_TO}: the run still refreshes the PostgreSQL / Valkey"
+        echo "                 patch images and rebuilds on fresh base images"
+    fi
+    if [[ -n "$UP_LATEST_PATCH" && "$UP_TO_PATCH" != "$UP_LATEST_PATCH" ]]; then
+        echo "                 (the latest on the ${UP_TRAIN} train is ${UP_TRAIN}.${UP_LATEST_PATCH})"
+    fi
+    echo "    1. pull PostgreSQL / Valkey patch images; rebuild Nautobot and the other"
+    echo "       locally built images on fresh base images (--pull) — the stack keeps"
+    echo "       running meanwhile"
+    echo "    2. stop Nautobot and the Celery workers (a job still running after 10 s"
+    echo "       is stopped), then back up the database and media with ./backup.sh"
+    echo "    3. start Nautobot alone (it runs the database migrations) and wait"
+    echo "       until it is healthy"
+    echo "    4. start the rest of the stack and check the running version"
+    echo "    If anything fails before step 3, the run is undone and the old version"
+    echo "    is started again."
+    echo "    Not touched: GitLab (needs its own upgrade path and backup), the answer"
+    echo "    service (pinned by ANSWER_SERVICE_VERSION), the firmware Filebrowser"
+    if [[ "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
+        echo "    Free disk where the backup goes: $(( UP_FREE_KB / 1048576 )) GB"
+        if (( UP_FREE_KB < 5 * 1048576 )); then
+            echo "    WARNING: under 5 GB free — the backup and the image rebuild may not fit." >&2
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Entra ID SSO pre-check — before anything is written
+# ---------------------------------------------------------------------------
+# NAUTOBOT_SSO_BACKEND persists in .env, so check the state this run WOULD
+# leave behind (this run's flag, else the existing .env value) against this
+# run's version: a later './setup.sh -v 3.1' must not leave SSO on for a
+# train that cannot run it.  Refusing here, before .env or anything else is
+# touched, leaves a working install as it was.
+case "$SSO_MODE" in
+    oidc|saml) SSO_BACKEND="$SSO_MODE" ;;
+    off)       SSO_BACKEND="" ;;
+    *)         SSO_BACKEND="$(env_value NAUTOBOT_SSO_BACKEND | tr '[:upper:]' '[:lower:]')" ;;
+esac
+SSO_MISSING=()
+if [[ -n "$SSO_BACKEND" ]]; then
+    case "$SSO_BACKEND" in
+        oidc) SSO_REQUIRED=( AAD_OAUTH2_TENANT_ID AAD_OAUTH2_KEY AAD_OAUTH2_SECRET ) ;;
+        saml) SSO_REQUIRED=( AAD_SAML_SP_ENTITY_ID AAD_SAML_IDP_ENTITY_ID AAD_SAML_IDP_SSO_URL AAD_SAML_IDP_CERT ) ;;
+        *)
+            echo "ERROR: NAUTOBOT_SSO_BACKEND in .env must be empty, oidc or saml (found '${SSO_BACKEND}')." >&2
+            exit 1
+            ;;
+    esac
+    if ! sso_version_supported "$NAUTOBOT_IMAGE_TAG"; then
+        echo "ERROR: Entra ID SSO (NAUTOBOT_SSO_BACKEND=${SSO_BACKEND}) needs Nautobot 2.4.49+" >&2
+        echo "       or 3.3.1+, but this run selects ${NAUTOBOT_IMAGE_TAG} — Nautobot would refuse to start." >&2
+        echo "       Pick a supported train (e.g. -v 3.3) or turn SSO off with --without-sso." >&2
+        echo "       Nothing was changed." >&2
+        exit 1
+    fi
+    # No xtrace while the values are read: --debug must not print secrets.
+    { set +x; } 2>/dev/null
+    for key in "${SSO_REQUIRED[@]}"; do
+        [[ -n "$(env_value "$key")" ]] || SSO_MISSING+=( "$key" )
+    done
+    [[ "$DEBUG_MODE" == true ]] && set -x
+    if [[ ${#SSO_MISSING[@]} -gt 0 && "$DO_START" == true ]]; then
+        echo "ERROR: Entra ID SSO (${SSO_BACKEND}) is on but these .env values are empty:" >&2
+        echo "       ${SSO_MISSING[*]}" >&2
+        echo "       Nautobot refuses to start without them.  Fill them in (README: Entra ID SSO)" >&2
+        echo "       or run with --without-sso, then re-run.  Nothing was changed." >&2
+        exit 1
+    fi
+fi
+
+# Web certificate pre-check: half a pair in certs/ would stop the run at
+# [6/7] (setup.sh never generates over it), so refuse before writing.
+if [[ ( -s "$CERT_FILE" && ! -s "$CERT_KEY" ) || ( -s "$CERT_KEY" && ! -s "$CERT_FILE" ) ]] \
+   && [[ ! -d "$CERT_FILE" && ! -d "$CERT_KEY" ]]; then
+    echo "ERROR: only one of certs/nautobot.crt and certs/nautobot.key is present.  Install" >&2
+    echo "       the pair with './setup.sh --cert CERT KEY', or remove the lone file to get a" >&2
+    echo "       self-signed pair.  Nothing was changed." >&2
+    exit 1
+fi
+
+ENV_BACKUP=""        # copy of .env taken before [3/7], the first step that writes it
+MIGRATION_NOTES=()   # one line per behaviour change or warning, summarised at the end
 
 # ---------------------------------------------------------------------------
 # Preflight checks
@@ -667,15 +1669,120 @@ echo "  openssl:  $(openssl version)"
 
 # --- Validate the Nautobot image tag exists on Docker Hub ---
 DOCKER_HUB_URL="https://hub.docker.com/v2/repositories/networktocode/nautobot/tags/${NAUTOBOT_IMAGE_TAG}"
-HTTP_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "$DOCKER_HUB_URL")"
-if [[ "$HTTP_STATUS" != "200" ]]; then
+HTTP_STATUS="$(curl -s -m 15 -o /dev/null -w "%{http_code}" "$DOCKER_HUB_URL" 2>/dev/null)" || true
+if [[ "$HTTP_STATUS" == "200" ]]; then
+    echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Docker Hub)"
+elif [[ "$HTTP_STATUS" == "404" ]]; then
     echo "  FAIL: Image tag 'networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}' not found on Docker Hub." >&2
     echo "" >&2
     echo "  Check available tags at:" >&2
     echo "    https://hub.docker.com/r/networktocode/nautobot/tags" >&2
     exit 1
+elif docker image inspect "networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}" &>/dev/null; then
+    # Offline, proxied or rate-limited: a re-run must not need Docker Hub.
+    echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (Docker Hub unreachable, HTTP ${HTTP_STATUS:-000}; using the local copy)"
+else
+    echo "  WARN: could not check 'networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}' on Docker Hub (HTTP ${HTTP_STATUS:-000})"
+    echo "        and it is not here yet; the build will need to pull it."
 fi
-echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Docker Hub)"
+
+if [[ "$UPGRADE" == true ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+        echo ""
+        echo "Dry run: the upgrade checks passed.  Nothing was changed."
+        echo "Run './setup.sh --upgrade${UPGRADE_TARGET:+=$UPGRADE_TARGET}' to upgrade."
+        exit 0
+    fi
+
+    # Keep the running images under a rollback tag: costs no disk, and a
+    # rollback is a retag rather than a rebuild (the rebuilt apps would not
+    # be the same versions).
+    UP_ROLLBACK_TAG="pre-upgrade-${UP_FROM}"
+    UP_NB_OLD_ID="$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)"
+    UP_NB_REF="$(docker inspect -f '{{.Config.Image}}' nautobot 2>/dev/null || true)"
+    for c in nautobot nautobot-celery-worker nautobot-celery-beat; do
+        up_id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null || true)"
+        up_ref="$(docker inspect -f '{{.Config.Image}}' "$c" 2>/dev/null || true)"
+        [[ -n "$up_id" && -n "$up_ref" ]] || continue
+        up_repo="$up_ref"
+        [[ "${up_ref##*/}" == *:* ]] && up_repo="${up_ref%:*}"
+        docker tag "$up_id" "${up_repo}:${UP_ROLLBACK_TAG}"
+        UP_IMAGE_REFS+=( "${up_repo}:${UP_ROLLBACK_TAG}=${up_ref}" )
+    done
+    UP_DB_BACKUP=""
+    UP_MEDIA_BACKUP=""
+
+    print_rollback() {
+        local r
+        echo "  To roll back to ${UP_FROM}:"
+        echo "    docker compose stop nautobot celery_worker celery_beat"
+        if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+            for r in "${UP_IMAGE_REFS[@]}"; do
+                echo "    docker tag ${r%%=*} ${r#*=}"
+            done
+        fi
+        echo "    set NAUTOBOT_VERSION=${UP_FROM}-py${UP_PY} in .env (a later --build then stays on ${UP_FROM})"
+        echo "    ./restore.sh --db-file $(printf '%q' "$UP_DB_BACKUP") --media-file $(printf '%q' "$UP_MEDIA_BACKUP")"
+        echo "    docker compose up -d"
+        echo "  Restore with the Nautobot containers stopped, as above: started, they"
+        echo "  would migrate the restored database forward again."
+    }
+    # Undo: point the image tags back at the old images, put the old pin back
+    # in .env, and restart the app containers if this run stopped them (they
+    # were never recreated, so 'start' brings back the old version).  The
+    # PostgreSQL / Valkey patch images already pulled are used at the next
+    # recreate of db/redis; same major, so that is harmless.
+    upgrade_undo() {
+        local r
+        if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+            for r in "${UP_IMAGE_REFS[@]}"; do
+                docker tag "${r%%=*}" "${r#*=}" || true
+            done
+        fi
+        [[ -f "$ENV_FILE" ]] && set_env_var NAUTOBOT_VERSION "$ENV_PIN"
+        echo "  Undone: the Nautobot images and .env (NAUTOBOT_VERSION=${ENV_PIN}) are back on ${UP_FROM}." >&2
+        if [[ "$UP_APPS_STOPPED" == true ]]; then
+            if run_compose start nautobot celery_worker celery_beat; then
+                echo "  Nautobot and the Celery workers were started again on ${UP_FROM}." >&2
+            else
+                echo "  WARNING: could not start the app containers again.  Start them with:" >&2
+                echo "    docker compose start nautobot celery_worker celery_beat" >&2
+            fi
+        else
+            echo "  The stack was not stopped and still runs ${UP_FROM}." >&2
+        fi
+        echo "  Already pulled or rebuilt (PostgreSQL / Valkey patch images, TACACS+ and" >&2
+        echo "  firmware download) are applied at the next 'docker compose up -d'." >&2
+    }
+    upgrade_on_exit() {
+        local rc=$?
+        trap - ERR
+        set +e
+        # Nautobot not recreated yet (e.g. db/redis failed to come up): the
+        # database was never migrated, so undo instead of advising a restore.
+        if [[ "$UP_PHASE" == migrating && $rc -ne 0 && -n "$UP_NB_OLD_ID" \
+              && "$(docker inspect -f '{{.Image}}' nautobot 2>/dev/null || true)" == "$UP_NB_OLD_ID" ]]; then
+            UP_PHASE=undo
+        fi
+        if [[ "$UP_PHASE" == undo ]]; then
+            echo "" >&2
+            echo "The upgrade stopped before Nautobot ${UP_TO} was started; undoing it..." >&2
+            upgrade_undo
+        elif [[ "$UP_PHASE" == migrating && $rc -ne 0 ]]; then
+            echo "" >&2
+            echo "The upgrade did not finish.  Nautobot ${UP_TO} was started on the database," >&2
+            echo "so the migrations may have run.  Backups: ${UP_DB_BACKUP}" >&2
+            echo "                                         ${UP_MEDIA_BACKUP}" >&2
+            echo "  To go forward: if a container is still starting (Nautobot migrating), watch it" >&2
+            echo "  (docker compose logs -f nautobot); once Nautobot is healthy, finish with:" >&2
+            echo "    docker compose up -d" >&2
+            print_rollback >&2
+        fi
+        exit "$rc"
+    }
+    UP_PHASE=undo
+    trap upgrade_on_exit EXIT
+fi
 
 # ---------------------------------------------------------------------------
 # Generate .env file
@@ -683,6 +1790,14 @@ echo "  image:    networktocode/nautobot:${NAUTOBOT_IMAGE_TAG} (verified on Dock
 
 echo ""
 echo "[3/7] Environment file..."
+
+# A re-run migrates an existing .env in place: keep a copy first (mode 600,
+# it holds secrets).  The end of the run removes it if nothing changed; a
+# run that fails part way leaves it for comparison.
+if [[ -f "$ENV_FILE" ]]; then
+    ENV_BACKUP="${ENV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    ( umask 077 && cp "$ENV_FILE" "$ENV_BACKUP" )
+fi
 
 if [[ -f "$ENV_FILE" ]]; then
     echo "  .env already exists — skipping generation."
@@ -699,6 +1814,7 @@ else
     echo "    DB_PASSWORD:        generated (${#DB_PASSWORD} chars)"
 
     SUPERUSER_PASSWORD="$(generate_alphanum 24)"
+    REDIS_PASSWORD="$(generate_alphanum 32)"
     echo "    SUPERUSER_PASSWORD: generated (${#SUPERUSER_PASSWORD} chars)"
 
     API_TOKEN="$(generate_api_token)"
@@ -784,8 +1900,8 @@ NAUTOBOT_NETWORK_SUBNET=192.0.2.0/24
 NAUTOBOT_DEBUG=False
 NAUTOBOT_LOG_LEVEL=INFO
 NAUTOBOT_METRICS_ENABLED=True
+NAUTOBOT_METRICS_AUTHENTICATED=True
 NAUTOBOT_MAX_PAGE_SIZE=0
-NAUTOBOT_HIDE_RESTRICTED_UI=True
 NAUTOBOT_INSTALLATION_METRICS_ENABLED=False
 
 # ---------------------------------------------------------------------------
@@ -807,7 +1923,7 @@ NAUTOBOT_DB_ENGINE=django.db.backends.postgresql
 # ---------------------------------------------------------------------------
 NAUTOBOT_REDIS_HOST=redis
 NAUTOBOT_REDIS_PORT=6379
-NAUTOBOT_REDIS_PASSWORD=
+NAUTOBOT_REDIS_PASSWORD=${REDIS_PASSWORD}
 NAUTOBOT_REDIS_SSL=False
 REDIS_MAXMEMORY=512mb
 
@@ -832,6 +1948,7 @@ NAPALM_TIMEOUT=30
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
+FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
 FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
@@ -870,6 +1987,9 @@ TACACS_NAUTOBOT_TOKEN=
 TACACS_DEVICE_TAG=tacacs
 TACACS_RENDER_INTERVAL=300
 TACACS_BREAKGLASS_USER=breakglass
+
+${SSO_ENV_HEADER}
+$(printf '%s=\n' "${SSO_ENV_KEYS[@]}")
 EOF
 
     chmod 600 "$ENV_FILE"
@@ -904,13 +2024,13 @@ echo "[4/7] Configuring Nautobot version..."
 # switch and showed up as uncommitted changes in `git status`.
 if [[ -f "$ENV_FILE" ]] && grep -qE '^NAUTOBOT_VERSION=' "$ENV_FILE"; then
     # Update existing line.
-    sed -i.bak "s|^NAUTOBOT_VERSION=.*|NAUTOBOT_VERSION=${NAUTOBOT_IMAGE_TAG}|" "$ENV_FILE"
+    sed -i.bak "s|^NAUTOBOT_VERSION=.*|NAUTOBOT_VERSION=${PIN_TAG}|" "$ENV_FILE"
     rm -f "${ENV_FILE}.bak"
-    echo "  .env: NAUTOBOT_VERSION → ${NAUTOBOT_IMAGE_TAG}"
+    echo "  .env: NAUTOBOT_VERSION → ${PIN_TAG}"
 elif [[ -f "$ENV_FILE" ]]; then
     # Append to an existing .env that predates this scheme.
-    printf '\nNAUTOBOT_VERSION=%s\n' "$NAUTOBOT_IMAGE_TAG" >> "$ENV_FILE"
-    echo "  .env: NAUTOBOT_VERSION appended (${NAUTOBOT_IMAGE_TAG})"
+    printf '\nNAUTOBOT_VERSION=%s\n' "$PIN_TAG" >> "$ENV_FILE"
+    echo "  .env: NAUTOBOT_VERSION appended (${PIN_TAG})"
 fi
 
 # Backward-compat: older .env files won't have NAUTOBOT_ENV.  Append it as
@@ -953,6 +2073,7 @@ if [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE"; the
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
+FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
 FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
@@ -981,6 +2102,50 @@ elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_ADMIN_PASSWORD=' "$ENV_FILE";
     printf '\nFIRMWARE_ADMIN_PASSWORD=%s\n' "$FW_ADMIN_PW" >> "$ENV_FILE"
     echo "  .env: FIRMWARE_ADMIN_PASSWORD generated and appended"
     echo "        Firmware UI admin password: ${FW_ADMIN_PW}  (user: see FIRMWARE_ADMIN_USER)"
+fi
+
+# Redis/Valkey password: .env files from before it was generated have it
+# empty (Valkey then accepts anyone on the Docker network).  Generate one
+# for the bundled Valkey only — an external Redis (NAUTOBOT_REDIS_HOST set
+# elsewhere) keeps whatever it is configured with.
+if [[ -f "$ENV_FILE" && -z "$(env_value NAUTOBOT_REDIS_PASSWORD)" \
+      && "$(env_value NAUTOBOT_REDIS_HOST)" =~ ^(redis)?$ ]]; then
+    if grep -qE '^NAUTOBOT_REDIS_PASSWORD=' "$ENV_FILE"; then
+        set_env_var NAUTOBOT_REDIS_PASSWORD "$(generate_alphanum 32)"
+    else
+        printf '\nNAUTOBOT_REDIS_PASSWORD=%s\n' "$(generate_alphanum 32)" >> "$ENV_FILE"
+    fi
+    echo "  .env: NAUTOBOT_REDIS_PASSWORD generated (Valkey now requires it)"
+    if [[ "$DO_START" == true ]]; then
+        MIGRATION_NOTES+=("Valkey now requires a password (NAUTOBOT_REDIS_PASSWORD); this run's full start applies it.")
+    else
+        MIGRATION_NOTES+=("Valkey now requires a password (NAUTOBOT_REDIS_PASSWORD).  Apply it with a full 'docker compose up -d', never 'up -d <service>'.")
+    fi
+    if [[ "$DO_START" != true ]] && docker inspect nautobot-redis &>/dev/null; then
+        echo "        The stack is running: apply it with a full 'docker compose up -d'"
+        echo "        (all services).  'up -d <service>' would restart Valkey with the"
+        echo "        password while the other containers keep the old, empty one."
+    fi
+fi
+
+# Older .env files have no FIRMWARE_ADMIN_BIND_ADDRESS, and Compose's
+# default is localhost: say so, rather than let the UI vanish silently.
+if [[ -f "$ENV_FILE" ]] && grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE" \
+        && ! grep -qE '^FIRMWARE_ADMIN_BIND_ADDRESS=' "$ENV_FILE"; then
+    printf '\n# Filebrowser admin UI (plain HTTP): localhost only by default.\nFIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1\n' >> "$ENV_FILE"
+    echo "  .env: FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 added: the firmware admin UI (port"
+    echo "        $(env_value FIRMWARE_FILEBROWSER_PORT)) now listens on this host only.  Use an SSH tunnel"
+    echo "        (ssh -L 8088:localhost:8088 <host>), or set a management IP there."
+    MIGRATION_NOTES+=("Firmware admin UI now listens on this host only (FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1); use an SSH tunnel.")
+fi
+
+# Older .env files have no NAUTOBOT_METRICS_AUTHENTICATED; /metrics now
+# needs a login or API token by default.  Write it down and say so.
+if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_METRICS_AUTHENTICATED=' "$ENV_FILE"; then
+    printf '\n# /metrics needs a login or API token; False = open to anyone who can reach it.\nNAUTOBOT_METRICS_AUTHENTICATED=True\n' >> "$ENV_FILE"
+    echo "  .env: NAUTOBOT_METRICS_AUTHENTICATED=True added: Prometheus scrapers of /metrics"
+    echo "        now need an API token (Authorization: Token <key>), or set it to False."
+    MIGRATION_NOTES+=("/metrics now needs an API token (NAUTOBOT_METRICS_AUTHENTICATED=True); update Prometheus or set it to False.")
 fi
 
 # Backward-compat: older .env files predate the optional TACACS+ add-on, and a
@@ -1016,6 +2181,19 @@ elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^TACACS_DEFAULT_KEY=' "$ENV_FILE"; then
     TACACS_KEY="$(generate_alphanum 32)"
     printf '\nTACACS_DEFAULT_KEY=%s\n' "$TACACS_KEY" >> "$ENV_FILE"
     echo "  .env: TACACS_DEFAULT_KEY generated and appended (32 chars)"
+fi
+
+# Backward-compat: older .env files predate Entra ID SSO.  Append each key
+# that is missing, one by one — never a whole block, which would put empty
+# duplicates after values the user already added by hand (the last
+# definition wins in a dotenv file).
+SSO_MISSING_KEYS=()
+for key in "${SSO_ENV_KEYS[@]}"; do
+    grep -qE "^${key}=" "$ENV_FILE" || SSO_MISSING_KEYS+=( "$key" )
+done
+if [[ ${#SSO_MISSING_KEYS[@]} -gt 0 ]]; then
+    { printf '\n%s\n' "$SSO_ENV_HEADER"; printf '%s=\n' "${SSO_MISSING_KEYS[@]}"; } >> "$ENV_FILE"
+    echo "  .env: Entra ID SSO variables appended (${#SSO_MISSING_KEYS[@]}, empty — SSO stays off until --with-sso)"
 fi
 
 # Backward-compat / override: FIRMWARE_BASE_URL — the device-facing download
@@ -1258,6 +2436,82 @@ EOF
 fi
 echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the stack: up -d, reboot, systemd)"
 
+# GitLab: compose runs GITLAB_VERSION, or 'latest' when unset (as it always
+# did).  GitLab can't skip required upgrade stops or go back, so pin the
+# version an existing install runs now; a new install gets the tested one.
+GITLAB_VERSION_NEW="19.7.0-ce.0"
+if [[ ",${NEW_PROFILES}," == *,gitlab,* && -z "$(env_value GITLAB_VERSION)" ]]; then
+    # New install = no GitLab container and no data in its volume ([5/7]
+    # creates the volume empty on every run, gitlab profile or not).  If
+    # the volume can't be read, assume data: that only leaves 'latest'.
+    GL_PIN=""
+    GL_HAS_DATA=true
+    if ! docker inspect nautobot-gitlab &>/dev/null; then
+        if ! docker volume inspect "$GITLAB_DATA_VOLUME" &>/dev/null; then
+            GL_HAS_DATA=false
+        elif GL_LS="$(docker run --rm --network none -v "${GITLAB_DATA_VOLUME}:/d:ro" \
+                "$HELPER_IMAGE" sh -c 'ls -A /d | head -n 1' 2>/dev/null)" && [[ -z "$GL_LS" ]]; then
+            GL_HAS_DATA=false
+        fi
+    fi
+    if [[ "$GL_HAS_DATA" != true ]]; then
+        GL_PIN="$GITLAB_VERSION_NEW"
+        echo "  .env: GITLAB_VERSION=${GL_PIN} (new GitLab install)"
+    else
+        # Existing data: read the version from the container that runs on
+        # it, else from the local 'latest' image it was started from.
+        GL_IMAGE="$(docker inspect -f '{{.Image}}' nautobot-gitlab 2>/dev/null || true)"
+        if [[ -z "$GL_IMAGE" ]] && docker image inspect gitlab/gitlab-ce:latest &>/dev/null; then
+            GL_IMAGE="gitlab/gitlab-ce:latest"
+        fi
+        GL_VER=""
+        if [[ -n "$GL_IMAGE" ]]; then
+            GL_VER="$(docker run --rm --network none --entrypoint cat "$GL_IMAGE" \
+                /opt/gitlab/embedded/service/gitlab-rails/VERSION 2>/dev/null | tr -d '[:space:]')" || GL_VER=""
+        fi
+        if [[ "$GL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            GL_PIN="${GL_VER}-ce.0"
+            echo "  .env: GITLAB_VERSION=${GL_PIN} (the version installed here).  Upgrade GitLab"
+            echo "        by raising it one step at a time along GitLab's upgrade path."
+            MIGRATION_NOTES+=("GitLab pinned to the version it runs now (GITLAB_VERSION=${GL_PIN}).")
+        else
+            echo "  WARNING: GitLab data exists (${GITLAB_DATA_VOLUME}) but its version could not be read."
+            echo "           It keeps running 'latest', as before.  Set GITLAB_VERSION in .env to the"
+            echo "           version that created it (e.g. 18.10.3-ce.0) to stop it moving on a pull."
+            MIGRATION_NOTES+=("WARNING: GitLab is not pinned (version unreadable); set GITLAB_VERSION in .env.")
+        fi
+    fi
+    if [[ -n "$GL_PIN" ]]; then
+        if grep -qE '^GITLAB_VERSION=' "$ENV_FILE"; then
+            set_env_var GITLAB_VERSION "$GL_PIN"
+        else
+            printf '\nGITLAB_VERSION=%s\n' "$GL_PIN" >> "$ENV_FILE"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Entra ID SSO (--with-sso[=oidc|saml] / --without-sso)
+# ---------------------------------------------------------------------------
+# The checks ran before anything was written (see "Entra ID SSO pre-check");
+# this only applies the switch and reports what is still missing.
+case "$SSO_MODE" in
+    oidc|saml)
+        set_env_var NAUTOBOT_SSO_BACKEND "$SSO_MODE"
+        echo "  .env: NAUTOBOT_SSO_BACKEND → ${SSO_MODE}"
+        ;;
+    off)
+        set_env_var NAUTOBOT_SSO_BACKEND ""
+        echo "  .env: NAUTOBOT_SSO_BACKEND cleared — SSO off (AAD_* values kept)"
+        ;;
+esac
+if [[ -n "$SSO_BACKEND" && ${#SSO_MISSING[@]} -gt 0 ]]; then
+    echo "  NOTE: Entra ID SSO (${SSO_BACKEND}) is on; fill in these .env values before starting:"
+    echo "        ${SSO_MISSING[*]}"
+elif [[ -n "$SSO_BACKEND" ]]; then
+    echo "  .env: Entra ID SSO on (${SSO_BACKEND})"
+fi
+
 # Echo the active environment tier so the user sees what they're operating on.
 CURRENT_ENV="$(env_value NAUTOBOT_ENV)"
 CURRENT_ENV="${CURRENT_ENV:-lab}"
@@ -1301,7 +2555,9 @@ for vol in "${ALL_VOLUMES[@]}"; do
     if docker volume inspect "$vol" &>/dev/null; then
         echo "  $vol — already exists"
     else
-        docker volume create "$vol" >/dev/null
+        # The label lets reset.sh tell this project's volumes from another
+        # project's with the same name (e.g. gitlab_data).
+        docker volume create --label "com.nautobot-composer.project=${PROJECT_NAME}" "$vol" >/dev/null
         echo "  $vol — created"
     fi
 done
@@ -1321,7 +2577,7 @@ done
 docker run --rm \
     -v "${MEDIA_VOLUME}:/media" \
     -v "${GIT_VOLUME}:/git" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         mkdir -p ${MKDIR_ARGS}
         chown -R ${NAUTOBOT_UID}:${NAUTOBOT_GID} /media /git
     "
@@ -1333,7 +2589,7 @@ docker run --rm \
 mkdir -p "${JOBS_HOST_DIR}"
 docker run --rm \
     -v "${JOBS_HOST_DIR}:/jobs" \
-    alpine chown -R "${NAUTOBOT_UID}:${NAUTOBOT_GID}" /jobs
+    "$HELPER_IMAGE" chown -R "${NAUTOBOT_UID}:${NAUTOBOT_GID}" /jobs
 
 # Ensure the bind-mounted secrets/ directory exists with tight-but-usable
 # permissions: owner = the invoking host user (so 'add-secret.sh' and plain
@@ -1367,6 +2623,17 @@ mkdir -p "${SECRETS_HOST_DIR}/nodes"
 # emergency device access is wanted everywhere.  The recursive chown below
 # then gives the file the same 640/stack-GID ownership as the rest of secrets.
 if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
+    # The TACACS+ image used to bind to ldap:// in cleartext when validation
+    # was off; the current upstream always runs StartTLS there.  Say so before
+    # a rebuild turns a DC without TLS into failed device logins.
+    TAC_URLS_LC="$(env_value TACACS_AD_URLS | tr '[:upper:]' '[:lower:]')"
+    TAC_VERIFY_LC="$(env_value TACACS_AD_TLS_VERIFY | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    if [[ "$TAC_VERIFY_LC" == false && " ${TAC_URLS_LC} " == *" ldap://"* ]]; then
+        echo "  WARNING: TACACS_AD_URLS uses ldap://.  The TACACS+ image now always runs StartTLS"
+        echo "           there (no cleartext LDAP): a domain controller without TLS will refuse"
+        echo "           every device login after the next build.  Enable LDAPS/StartTLS on the DC."
+        MIGRATION_NOTES+=("WARNING: TACACS+ now needs TLS on the domain controller for ldap:// (StartTLS).")
+    fi
     # The username has no '$', so it is safe in .env (Compose reads it there).
     if ! grep -qE '^TACACS_BREAKGLASS_USER=' "$ENV_FILE"; then
         printf '\nTACACS_BREAKGLASS_USER=breakglass\n' >> "$ENV_FILE"
@@ -1392,7 +2659,7 @@ fi
 
 docker run --rm \
     -v "${SECRETS_HOST_DIR}:/secrets" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets
         chmod 750 /secrets
         find /secrets -type d -exec chmod 750 {} +
@@ -1402,33 +2669,73 @@ docker run --rm \
 
 # Web TLS certificate: the nautobot service bind-mounts ./certs/nautobot.crt
 # and ./certs/nautobot.key over uWSGI's cert paths, so those two files MUST
-# exist before the stack starts.  Generate a self-signed pair if the user has
-# not supplied their own — the stack then serves HTTPS out of the box (with a
-# browser warning) and the operator can drop in a CA-issued cert later and
-# restart nautobot.  openssl is a setup.sh preflight requirement.
+# exist before the stack starts.  Generate a self-signed pair if neither is
+# there — the stack then serves HTTPS out of the box (with a browser
+# warning); './setup.sh --cert CERT KEY' installs a CA-issued pair later.
+# Never generate over half a pair: that would overwrite the user's file.
 mkdir -p "${CERTS_HOST_DIR}"
+for f in "$CERT_FILE" "$CERT_KEY"; do
+    # Docker creates an empty directory at a missing bind-mount source when
+    # the stack is started before setup.sh.
+    if [[ -d "$f" ]] && ! rmdir "$f" 2>/dev/null; then
+        echo "  FAIL: ${f} is a directory, not a file, and could not be removed." >&2
+        echo "        Remove it, then re-run setup.sh." >&2
+        exit 1
+    fi
+done
 if [[ -s "$CERT_FILE" && -s "$CERT_KEY" ]]; then
     echo "  Web TLS cert present (certs/nautobot.crt) — leaving it untouched."
+    # Anything but the self-signed pair setup.sh generates (CN=localhost)
+    # is checked, read-only: the files as they are on disk are what uWSGI
+    # loads, so a pair that only works after --cert rewrites it is flagged.
+    if ! [[ "$(cert_subject "$CERT_FILE")" =~ CN\ ?=\ ?localhost$ \
+            && "$(cert_subject "$CERT_FILE")" == "$(cert_issuer "$CERT_FILE")" ]]; then
+        # The stage holds an unprotected copy of the key: private, and
+        # removed even on Ctrl-C.
+        CERT_UMASK="$(umask)"
+        umask 077
+        CERT_STAGE="$(mktemp -d "${CERTS_HOST_DIR}/.stage.XXXXXX" 2>/dev/null || mktemp -d)"
+        trap 'rm -rf "$CERT_STAGE"; exit 130' INT TERM
+        CERT_FIX="./setup.sh --cert CERT KEY"
+        CERT_REPORT="$(cert_check "$CERT_FILE" "$CERT_KEY" "" "$CERT_STAGE" ro 2>&1)" && rc=0 || rc=$?
+        if [[ "$rc" == 0 ]]; then
+            # The files passed the checks: if uWSGI still can't load them,
+            # rewriting them is the fix.
+            CERT_FIX="./setup.sh --cert   (no files: rewrites the pair in certs/)"
+            CERT_REPORT="${CERT_REPORT}
+$(cert_load_check "$CERT_FILE" "$CERT_KEY" 2>&1)" && rc=0 || rc=$?
+            [[ "$rc" == 2 || "$rc" == 4 ]] && rc=0
+            if [[ "$rc" == 0 ]] && ! { cmp -s "$CERT_STAGE/nautobot.crt" "$CERT_FILE" \
+                    && LC_ALL=C head -1 "$CERT_KEY" | grep -qE '^-----BEGIN [A-Z ]*PRIVATE KEY-----$' \
+                    && ! LC_ALL=C grep -q "$(printf '\r')" "$CERT_KEY"; }; then
+                CERT_REPORT="${CERT_REPORT}
+  NOTE  './setup.sh --cert' (no files) would rewrite them in the plain PEM layout uWSGI reads."
+            fi
+        fi
+        rm -rf "$CERT_STAGE"
+        trap - INT TERM
+        umask "$CERT_UMASK"
+        printf '%s\n' "$CERT_REPORT" | sed 's/^/  /'
+        if [[ "$rc" != 0 ]]; then
+            echo "  WARNING: uWSGI cannot serve this pair, so the web UI will not start." >&2
+            echo "           Fix it with: ${CERT_FIX}" >&2
+        fi
+    fi
+elif [[ -s "$CERT_FILE" || -s "$CERT_KEY" ]]; then
+    echo "  FAIL: only one of certs/nautobot.crt and certs/nautobot.key is present." >&2
+    echo "        Install the pair with './setup.sh --cert CERT KEY', or remove the" >&2
+    echo "        lone file to get a self-signed pair." >&2
+    exit 1
 else
     echo "  Generating a self-signed web TLS cert (certs/nautobot.crt) ..."
     openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$CERT_KEY" -out "$CERT_FILE" -days 825 \
         -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
-    echo "    Self-signed — browsers will warn.  Replace certs/nautobot.crt and"
-    echo "    certs/nautobot.key with a CA-issued cert, then: docker compose restart nautobot"
+    echo "    Self-signed — browsers will warn.  Install a CA-issued cert with:"
+    echo "      ./setup.sh --cert your.crt your.key"
 fi
-# Ownership: host user can edit; container GID (999) can read the key via group
-# (key 640, cert 644).  Same helper-container pattern as ./secrets above.
-docker run --rm \
-    -v "${CERTS_HOST_DIR}:/certs" \
-    alpine sh -c "
-        chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /certs
-        chmod 750 /certs
-        [ -f /certs/nautobot.crt ] && chmod 644 /certs/nautobot.crt
-        [ -f /certs/nautobot.key ] && chmod 640 /certs/nautobot.key
-        true
-    "
+fix_cert_perms
 
 # ---------------------------------------------------------------------------
 # Answer service image pin (--answer-service-version).  Written whether or
@@ -1558,21 +2865,42 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
             echo "             Create it manually, e.g.:  openssl passwd -6 > secrets/root_password_hash"
         fi
     fi
+    # The container mounts these two files (not all of ./secrets).  A
+    # missing bind source would become an empty directory, so make sure
+    # both exist: an empty hash file reads as "not provisioned" (and is
+    # regenerated on the next run); root_ssh_keys is used only when
+    # ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys.
+    for f in "$ROOT_HASH_FILE" "${SECRETS_HOST_DIR}/root_ssh_keys"; do
+        [[ -d "$f" ]] && { rmdir "$f" 2>/dev/null || true; }
+        [[ -e "$f" ]] || (umask 077; : > "$f")
+    done
+    # Older layouts mounted all of ./secrets, so the keys file could be any
+    # path under /secrets.  Only /secrets/root_ssh_keys is mounted now, and
+    # the answer service skips an unreadable file without an error.
+    ASVC_KEYS_PATH="$(env_value ANSWER_ROOT_SSH_KEYS_FILE)"
+    if [[ -n "$ASVC_KEYS_PATH" && "$ASVC_KEYS_PATH" != /secrets/root_ssh_keys ]]; then
+        echo "    WARNING: ANSWER_ROOT_SSH_KEYS_FILE=${ASVC_KEYS_PATH} is not mounted any more, so new"
+        echo "             nodes would get no root SSH keys.  Move the file to secrets/root_ssh_keys"
+        echo "             and set ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys."
+        MIGRATION_NOTES+=("WARNING: ANSWER_ROOT_SSH_KEYS_FILE must be /secrets/root_ssh_keys (file: secrets/root_ssh_keys).")
+    fi
 
     # Ownership: a non-root answer-service container in the stack GID can read
     # the key/hash (640) while the host user keeps edit access — like ./secrets.
     docker run --rm \
         -v "${ASVC_CERT_DIR}:/tls" \
         -v "${SECRETS_HOST_DIR}:/secrets" \
-        alpine sh -c "
+        "$HELPER_IMAGE" sh -c "
             chown -R ${EUID:-$(id -u)}:${NAUTOBOT_GID} /tls
             chmod 750 /tls
             [ -f /tls/answer-service.crt ] && chmod 644 /tls/answer-service.crt
             [ -f /tls/answer-service.key ] && chmod 640 /tls/answer-service.key
-            if [ -f /secrets/root_password_hash ]; then
-                chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets/root_password_hash
-                chmod 640 /secrets/root_password_hash
-            fi
+            for f in /secrets/root_password_hash /secrets/root_ssh_keys; do
+                if [ -f \$f ]; then
+                    chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} \$f
+                    chmod 640 \$f
+                fi
+            done
             true
         "
 
@@ -1688,7 +3016,7 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
             echo "    secrets/answer_service_admin_token in sync."
         else
             printf '%s' "$FORGE_TOKEN" > "$FORGE_SECRET_FILE"
-            docker run --rm -v "${SECRETS_HOST_DIR}:/secrets" alpine sh -c "
+            docker run --rm -v "${SECRETS_HOST_DIR}:/secrets" "$HELPER_IMAGE" sh -c "
                 chown ${EUID:-$(id -u)}:${NAUTOBOT_GID} /secrets/answer_service_admin_token
                 chmod 640 /secrets/answer_service_admin_token
                 true
@@ -1790,7 +3118,7 @@ docker run --rm \
     -v "${GIT_VOLUME}:/git" \
     -v "${JOBS_HOST_DIR}:/jobs" \
     -v "${SECRETS_HOST_DIR}:/secrets" \
-    alpine sh -c "
+    "$HELPER_IMAGE" sh -c "
         echo '  ${MEDIA_VOLUME}  owner='\$(stat -c '%u:%g' /media);
         for d in /media/*/; do
             echo '    '\$(basename \$d)'/  owner='\$(stat -c '%u:%g' \$d);
@@ -1819,18 +3147,13 @@ echo "[7/7] Verifying container access to bind-mounted files..."
 # helper container (same no-sudo pattern as the volume chown above).
 CONFIG_HOST_FILE="${SCRIPT_DIR}/nautobot_config.py"
 
-check_bind_file_readable() {
-    docker run --rm --user "${NAUTOBOT_UID}:${NAUTOBOT_GID}" \
-        -v "$1:/check:ro" \
-        alpine sh -c 'cat /check >/dev/null' &>/dev/null
-}
-
+# (check_bind_file_readable: defined with the certificate helpers above.)
 if check_bind_file_readable "$CONFIG_HOST_FILE"; then
     echo "  nautobot_config.py — readable by container user (UID ${NAUTOBOT_UID})"
 else
     echo "  nautobot_config.py — NOT readable by container user (UID ${NAUTOBOT_UID})"
     echo "  Repairing: adding world-read (chmod o+r) via helper container..."
-    docker run --rm -v "${CONFIG_HOST_FILE}:/check" alpine chmod o+r /check || true
+    docker run --rm -v "${CONFIG_HOST_FILE}:/check" "$HELPER_IMAGE" chmod o+r /check || true
     if check_bind_file_readable "$CONFIG_HOST_FILE"; then
         echo "  Repaired — nautobot_config.py is now readable."
     else
@@ -1849,6 +3172,34 @@ else
     fi
 fi
 
+# docker-compose.yml also bind-mounts ./templates (the SSO-first login page).
+# Not fatal if unreadable: nautobot_config.py then leaves it off the template
+# path and Nautobot shows its stock login page, with no error anywhere.  So
+# repair it the same way, and only warn if that fails.
+TEMPLATES_HOST_DIR="${SCRIPT_DIR}/templates"
+if [[ -d "$TEMPLATES_HOST_DIR" ]]; then
+    if check_bind_dir_file_readable "$TEMPLATES_HOST_DIR" sso/login.html; then
+        echo "  templates/ — readable by container user (UID ${NAUTOBOT_UID})"
+    else
+        echo "  templates/ — NOT readable by container user (UID ${NAUTOBOT_UID})"
+        echo "  Repairing: adding world-read (chmod -R o+rX) via helper container..."
+        docker run --rm -v "${TEMPLATES_HOST_DIR}:/check" "$HELPER_IMAGE" chmod -R o+rX /check || true
+        if check_bind_dir_file_readable "$TEMPLATES_HOST_DIR" sso/login.html; then
+            echo "  Repaired — templates/ is now readable."
+            # Read once at startup, and 'up -d' leaves an unchanged container
+            # running: say so again at the end, below any build output.
+            MIGRATION_NOTES+=("templates/ was not readable by Nautobot; now repaired.  With SSO on, apply it with 'docker compose restart nautobot'.")
+        else
+            echo "  WARNING: templates/sso/login.html is still not readable as UID ${NAUTOBOT_UID}." >&2
+            echo "           Nautobot still works; with SSO on it shows its stock login page" >&2
+            echo "           instead of the SSO-first one.  Fix manually:" >&2
+            echo "             sudo chmod -R o+rX '${TEMPLATES_HOST_DIR}'" >&2
+            echo "           On SELinux-enforcing hosts you may also need:" >&2
+            echo "             sudo chcon -Rt container_file_t '${TEMPLATES_HOST_DIR}'" >&2
+        fi
+    fi
+fi
+
 echo ""
 echo "Setup complete."
 
@@ -1858,6 +3209,37 @@ echo "Setup complete."
 
 if [[ "$DO_BUILD" == true ]]; then
     echo ""
+    # --pull refreshes the base images.  With SSO on, a floating train cached
+    # locally (e.g. an old 2.4) can predate the release SSO needs, and
+    # Nautobot would then refuse to start; an upgrade needs the new release.
+    PULL_FLAG=""
+    PULL_WHY=""
+    if [[ "$UPGRADE" == true ]]; then
+        PULL_FLAG="--pull"
+        PULL_WHY="fresh base images for the upgrade"
+        echo "Pulling the PostgreSQL and Valkey patch images (docker compose pull db redis)..."
+        run_compose pull db redis
+        echo ""
+    elif [[ "$(tag_train "$NAUTOBOT_IMAGE_TAG")" != "$(tag_train "$ENV_PIN")" ]]; then
+        # Another train (-v): build on its current release, not a cached
+        # one.  The same train keeps the cached base, so only --upgrade,
+        # with its backup, moves a stack to a newer patch release.
+        PULL_FLAG="--pull"
+        PULL_WHY="new version"
+    elif [[ -n "$SSO_BACKEND" ]]; then
+        # SSO needs a minimum release: refresh only a cached base below it.
+        cached="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' \
+            "networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}" 2>/dev/null || true)"
+        cached="${cached#v}"
+        if [[ -n "$cached" ]] && ! sso_version_supported "$cached"; then
+            PULL_FLAG="--pull"
+            PULL_WHY="the cached ${cached} is below what SSO needs"
+        fi
+    fi
+    if [[ -z "$PULL_FLAG" && -n "$ENV_PIN" ]]; then
+        echo "  (Building on the cached base image; './setup.sh --upgrade' moves to the"
+        echo "   latest patch release, with a backup.)"
+    fi
     # The answer service is PULLED at its pin (docker-compose.yml: image +
     # pull_policy missing); its build section is only the registry-unreachable
     # fallback.  A bare `compose build` would build it from the git tag and
@@ -1873,20 +3255,68 @@ if [[ "$DO_BUILD" == true ]]; then
         while IFS= read -r svc; do
             [[ -z "$svc" || "$svc" == "answer-service" ]] && continue
             BUILD_SERVICES+=( "$svc" )
-        done < <(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" config --services)
+        done < <(run_compose config --services)
         if [[ ${#BUILD_SERVICES[@]} -gt 0 ]]; then
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build "${BUILD_SERVICES[@]}"
+            run_compose build ${PULL_FLAG} "${BUILD_SERVICES[@]}"
         fi
     else
-        echo "Building the Nautobot image (docker compose build)..."
-        docker compose -f "${SCRIPT_DIR}/docker-compose.yml" build
+        echo "Building the Nautobot image (docker compose build${PULL_FLAG:+ ${PULL_FLAG} — ${PULL_WHY}})..."
+        run_compose build ${PULL_FLAG}
     fi
 fi
 
 if [[ "$DO_START" == true ]]; then
     echo ""
-    echo "Starting the stack (docker compose up -d)..."
-    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
+    if [[ "$UPGRADE" == true ]]; then
+        # The new image must carry the target release before anything is
+        # stopped (Docker Hub's floating tag can lag a new patch).
+        if [[ -n "$UP_NB_REF" ]]; then
+            UP_BUILT="$(docker run --rm --network none --entrypoint nautobot-server "$UP_NB_REF" version 2>/dev/null \
+                | sed -n 's/^Nautobot version:[[:space:]]*//p' | head -1 || true)"
+            UP_BUILT="${UP_BUILT%%[!0-9.]*}"
+            if [[ -n "$UP_BUILT" && "$UP_BUILT" != "$UP_TO" ]]; then
+                echo "ERROR: the new image carries Nautobot ${UP_BUILT}, not ${UP_TO}." >&2
+                if [[ "$PIN_TAG" != *.*.*-py* ]]; then
+                    echo "       Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
+                    echo "       './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
+                fi
+                exit 1
+            fi
+        fi
+        # Stop the app containers, then back up the quiet database: the
+        # backup is the exact state the new version migrates from.
+        echo "Stopping Nautobot and the Celery workers (docker compose stop)..."
+        UP_APPS_STOPPED=true
+        run_compose stop nautobot celery_worker celery_beat
+        echo ""
+        echo "Backing up before the upgrade (./backup.sh)..."
+        UP_BACKUP_LOG="$(mktemp)"
+        # NAUTOBOT_VER names the files: backup.sh cannot ask the stopped container.
+        if ! NAUTOBOT_VER="$UP_FROM" "${SCRIPT_DIR}/backup.sh" 2>&1 | tee "$UP_BACKUP_LOG"; then
+            rm -f "$UP_BACKUP_LOG"
+            echo "ERROR: the backup failed, so the upgrade stops here." >&2
+            exit 1
+        fi
+        UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+        UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+        rm -f "$UP_BACKUP_LOG"
+        if [[ -z "$UP_DB_BACKUP" || -z "$UP_MEDIA_BACKUP" ]]; then
+            echo "ERROR: backup.sh did not report both a database and a media file, so the" >&2
+            echo "       upgrade stops here." >&2
+            exit 1
+        fi
+        # Migrations run in each Nautobot container's entrypoint
+        # (post_upgrade).  Start Nautobot alone so they run once, with no
+        # old-version worker running against the new schema meanwhile.
+        echo ""
+        echo "Starting Nautobot ${UP_TO} alone (it runs the database migrations; db and"
+        echo "  redis are recreated on their new images)..."
+        UP_PHASE=migrating
+        run_compose up -d nautobot
+    else
+        echo "Starting the stack (docker compose up -d)..."
+        run_compose up -d
+    fi
 fi
 
 if [[ "$DO_WAIT" == true ]]; then
@@ -1901,7 +3331,7 @@ if [[ "$DO_WAIT" == true ]]; then
     deadline=$(($(date +%s) + 900))
     last_status=""
     while true; do
-        cid="$(docker compose -f "${SCRIPT_DIR}/docker-compose.yml" ps -q nautobot 2>/dev/null || true)"
+        cid="$(run_compose ps -q nautobot 2>/dev/null || true)"
         if [[ -z "$cid" ]]; then
             echo "  ERROR: nautobot container not found — did 'compose up -d' succeed?" >&2
             exit 1
@@ -1926,7 +3356,7 @@ if [[ "$DO_WAIT" == true ]]; then
             unhealthy)
                 echo
                 echo "  ERROR: nautobot reported unhealthy.  Recent logs:" >&2
-                docker compose -f "${SCRIPT_DIR}/docker-compose.yml" logs --tail 50 nautobot >&2
+                run_compose logs --tail 50 nautobot >&2
                 exit 1
                 ;;
         esac
@@ -1934,11 +3364,56 @@ if [[ "$DO_WAIT" == true ]]; then
         if [[ $(date +%s) -ge $deadline ]]; then
             echo
             echo "  ERROR: timed out after 15 minutes.  Recent logs:" >&2
-            docker compose -f "${SCRIPT_DIR}/docker-compose.yml" logs --tail 50 nautobot >&2
+            run_compose logs --tail 50 nautobot >&2
             exit 1
         fi
         sleep 5
     done
+fi
+
+if [[ "$UPGRADE" == true ]]; then
+    echo ""
+    echo "Starting the rest of the stack (docker compose up -d)..."
+    run_compose up -d
+    UP_NOW="$(running_nautobot_version)"
+    UP_DOWN=()
+    for c in nautobot-celery-worker nautobot-celery-beat; do
+        docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null | grep -q true || UP_DOWN+=( "$c" )
+    done
+    echo ""
+    if [[ "$UP_NOW" == "$UP_FROM" && "$UP_NOW" != "$UP_TO" ]]; then
+        # The build got the old release (Docker Hub's floating tag lags the
+        # new patch): nothing was migrated, nothing to roll back.
+        UP_PHASE=done
+        echo "WARNING: Nautobot still reports ${UP_FROM}, not ${UP_TO}: the build received the" >&2
+        echo "         old release.  The stack is running ${UP_FROM}; nothing needs rolling back." >&2
+        if [[ "$PIN_TAG" != *.*.*-py* ]]; then
+            echo "         Docker Hub's floating ${UP_TRAIN} tag may not point at ${UP_TO} yet;" >&2
+            echo "         './setup.sh --upgrade=${UP_TO}' pins the exact release." >&2
+        fi
+        exit 1
+    fi
+    if [[ "$UP_NOW" != "$UP_TO" ]]; then
+        echo "ERROR: Nautobot reports '${UP_NOW:-unknown}', not ${UP_TO}." >&2
+        exit 1
+    fi
+    if [[ ${#UP_DOWN[@]} -gt 0 ]]; then
+        echo "ERROR: Nautobot ${UP_TO} is up, but not running: ${UP_DOWN[*]}" >&2
+        echo "       Check: docker compose logs --tail 100 celery_worker celery_beat" >&2
+        exit 1
+    fi
+    UP_PHASE=done
+    echo "Upgrade complete: Nautobot ${UP_FROM} -> ${UP_TO}."
+    echo "  Backups: ${UP_DB_BACKUP}"
+    echo "           ${UP_MEDIA_BACKUP}"
+    print_rollback
+    echo "  Once you are happy with ${UP_TO}, free the old images:"
+    if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
+        for r in "${UP_IMAGE_REFS[@]}"; do
+            echo "    docker image rm ${r%%=*}"
+        done
+    fi
+    echo "  Backups are not pruned automatically: clear old ones from ./backups/ yourself."
 fi
 
 # ---------------------------------------------------------------------------
@@ -2027,7 +3502,7 @@ def enqueue(method, path, data, what):
                       f"request after {WORKER_WAIT} s. {detail_of(e)}".rstrip())
                 print("      Check:  docker compose ps celery_worker")
                 print("              docker compose logs --tail 100 celery_worker")
-                print("      Re-run './setup.sh -v <your train> --with-nfv-jobs' once it is healthy.")
+                print("      Re-run './setup.sh --with-nfv-jobs' once it is healthy.")
                 sys.exit(1)
             if not waiting:
                 print(f"    waiting for a Celery worker (up to {WORKER_WAIT} s) — "
@@ -2099,6 +3574,26 @@ print("      add-secret.sh) and create your Devices per the repo's getting-start
 NFVPY
     fi
 fi
+# ---------------------------------------------------------------------------
+# What this run changed for an existing install
+# ---------------------------------------------------------------------------
+
+if [[ -n "$ENV_BACKUP" ]]; then
+    if cmp -s "$ENV_FILE" "$ENV_BACKUP"; then
+        rm -f "$ENV_BACKUP"
+    else
+        echo ""
+        echo ".env was changed; the previous copy is ${ENV_BACKUP#"${SCRIPT_DIR}/"}"
+    fi
+fi
+if (( ${#MIGRATION_NOTES[@]} > 0 )); then
+    echo ""
+    echo "Changes for this install (README: Updating this repository on an existing install):"
+    for note in "${MIGRATION_NOTES[@]}"; do
+        echo "  - ${note}"
+    done
+fi
+
 # ---------------------------------------------------------------------------
 # Final next-steps message
 # ---------------------------------------------------------------------------

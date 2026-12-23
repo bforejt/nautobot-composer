@@ -66,9 +66,8 @@ Do it manually instead if you prefer:
    The tag comes from `ANSWER_SERVICE_VERSION` in `.env` (default `v0.1.0`).
    The nautobot-proxmox jobs refuse a service older than they require, so
    after syncing that repo in Nautobot move the pin to a tag the jobs accept
-   (`./setup.sh -v <your train> --answer-service-version vX.Y.Z` — pass `-v`
-   on an existing install, setup.sh re-pins `NAUTOBOT_VERSION` every run — or
-   edit `.env`) and pull again. Developing the service: set
+   (`./setup.sh --answer-service-version vX.Y.Z` — it keeps the
+   `NAUTOBOT_VERSION` in `.env` — or edit `.env`) and pull again. Developing the service: set
    `ANSWER_SERVICE_BUILD_CONTEXT` to a checkout and use
    `up -d --build answer-service` instead; back to the published image with
    `docker compose pull --policy always answer-service` then `up -d` (a plain
@@ -82,8 +81,11 @@ Do it manually instead if you prefer:
   unit — same pattern as the firmware profile.
 - This service is the deliberate exception to the "nothing in the stack
   writes `./secrets`" rule: it writes only under `./secrets/nodes/`
-  (firstboot-captured per-node Proxmox tokens). Nautobot's own mount of the
-  directory stays read-only.
+  (firstboot-captured per-node Proxmox tokens). It sees nothing else of
+  `./secrets` except `root_password_hash` and `root_ssh_keys`, read-only.
+  In Nautobot, only the Celery worker can write `./secrets/nodes/` (the
+  Host Baseline job's service-account tokens); the web and beat
+  containers mount `./secrets` read-only.
 - `certs/` is git-ignored — the keypair never leaves this host.
 - **Back up** `certs/` (fingerprint baked into prepared installer media),
   `../secrets/nodes/` (tokens recoverable only by node reinstall), and the

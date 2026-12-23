@@ -6,35 +6,28 @@ directory:
 
 | File | Mounted into the container as | Purpose |
 |------|-------------------------------|---------|
-| `nautobot.crt` | `/opt/nautobot/nautobot.crt` | Server certificate (PEM) |
-| `nautobot.key` | `/opt/nautobot/nautobot.key` | Private key (PEM) |
+| `nautobot.crt` | `/opt/nautobot/nautobot.crt` | Your certificate, then the CA's intermediate certificate(s) (PEM) |
+| `nautobot.key` | `/opt/nautobot/nautobot.key` | Its private key (PEM, no passphrase) |
 
 `setup.sh` generates a **self-signed** pair here if none exists, so the stack
 always has a working certificate (browsers will still warn — it isn't trusted).
-To remove the browser warning, replace both files with a certificate issued by
-a CA your browsers trust, then restart the web service:
+
+To install a certificate from your CA, don't copy files here by hand. Run:
 
 ```bash
-cp /path/to/your.crt certs/nautobot.crt
-cp /path/to/your.key certs/nautobot.key
-docker compose restart nautobot
+./setup.sh --cert your.crt your.key
+# add --cert-chain intermediate.crt if it says the chain is incomplete
 ```
 
-Requirements for the files you drop in:
+It checks the pair (format, key match, passphrase, expiry, chain, names, and
+that Nautobot's own TLS library loads it), writes both files in the format uWSGI needs, sets the permissions the
+container user needs (key `640`, group 999), keeps the replaced pair as
+`*.previous`, recreates only the nautobot container, and confirms port 443
+serves the new certificate. No rebuild is needed. See the main README,
+"Web TLS Certificate", for what each check means.
 
-- **PEM format.** `nautobot.crt` should contain the **full chain** — your leaf
-  certificate first, followed by any intermediate CA certificates — or browsers
-  may report an incomplete chain.
-- **Unencrypted key.** uWSGI starts non-interactively and cannot prompt for a
-  passphrase; decrypt the key first if it is protected
-  (`openssl rsa -in enc.key -out nautobot.key`).
-- **Matching hostname.** The certificate's Common Name / Subject Alternative
-  Names must cover the hostname you browse to (and that hostname must be in
-  `NAUTOBOT_ALLOWED_HOSTS` in `.env`).
+Files already placed here by hand: `./setup.sh --cert` (no files) checks and
+applies them.
 
 Everything in this directory except this README is git-ignored — private keys
-and certificates are never committed. `setup.sh` sets ownership so the Nautobot
-container (UID/GID 999) can read the key while the host user can still edit it.
-
-The change takes effect on `docker compose restart nautobot` (or the next
-`up -d`); uWSGI reads the certificate once at startup.
+and certificates are never committed.

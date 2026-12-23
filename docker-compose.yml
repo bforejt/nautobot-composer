@@ -1,6 +1,6 @@
 ---
 # Nautobot — Docker Compose
-# Supports Nautobot 2.4, 3.0, and 3.1 — select the version via ./setup.sh -v,
+# Supports Nautobot 2.4 and 3.0–3.3 — select the version via ./setup.sh -v,
 # which writes NAUTOBOT_VERSION into .env where this file picks it up below.
 # Docs: https://docs.nautobot.com/projects/core/en/stable/user-guide/administration/guides/docker/
 
@@ -58,10 +58,15 @@ x-nautobot-volumes: &nautobot-volumes
     # if this line is removed (e.g. for shipping a standalone production
     # image).  Read-only: Nautobot never writes to its config file.
     - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
+    # SSO-first login page (templates/sso/login.html).  Used only with SSO on
+    # (nautobot_config.py adds it to the template path); without this mount
+    # Nautobot shows its stock login page.
+    - ./templates:/opt/nautobot/templates:ro
     # Web TLS cert/key served by uWSGI on :8443 (see uwsgi.ini in the image:
     # "https = 0.0.0.0:8443,<crt>,<key>").  These override the image's baked
-    # self-signed pair with the files in ./certs — drop a CA-issued cert there
-    # to remove the browser warning, then restart nautobot.  setup.sh generates
+    # self-signed pair with the files in ./certs — install a CA-issued cert
+    # with './setup.sh --cert CERT KEY' (checks, installs, recreates nautobot;
+    # no rebuild).  setup.sh generates
     # a self-signed fallback so the mount source always exists.  See
     # ./certs/README.md.  (Only the nautobot web service uses these; the celery
     # containers share this anchor and simply ignore them.)
@@ -82,6 +87,15 @@ services:
     # listens on 8080 internally (healthcheck below, prod Caddy overlay).
     ports:
       - "443:8443"
+    # uWSGI's request-header buffer.  The image default (4096 bytes) is too
+    # small for the Entra ID SSO return trip: the long authorization code in
+    # the callback URL plus cookies goes over it, uWSGI logs "invalid request
+    # block size" and drops the connection (ERR_EMPTY_RESPONSE in the
+    # browser).  The image's entrypoint writes this into uwsgi.ini; the cost
+    # is this many bytes per worker.  Override in .env if ever needed
+    # (uWSGI's maximum is 65535).
+    environment:
+      NAUTOBOT_UWSGI_BUFFER_SIZE: ${NAUTOBOT_UWSGI_BUFFER_SIZE:-32768}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health/"]
       interval: 30s
@@ -117,15 +131,20 @@ services:
       - ./secrets:/opt/nautobot/secrets:ro
       - ./secrets/nodes:/opt/nautobot/secrets/nodes
       - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
+      - ./templates:/opt/nautobot/templates:ro
       - ./certs/nautobot.crt:/opt/nautobot/nautobot.crt:ro
       - ./certs/nautobot.key:/opt/nautobot/nautobot.key:ro
     environment:
       # Nautobot >= 2.4.24 / 3.0.1 (off by default): the worker touches
       # /tmp/nautobot_celery_worker_heartbeat every 1 s and creates
       # /tmp/nautobot_celery_worker_ready once it can accept tasks.  Every
-      # `setup.sh -v` train (2.4, 3.0, 3.1, 3.2) resolves above that floor.
+      # `setup.sh -v` train (2.4, 3.0, 3.1, 3.2, 3.3) resolves above that floor.
       # Paths are overridable via NAUTOBOT_CELERY_WORKER_{HEARTBEAT,READINESS}_FILE.
       NAUTOBOT_CELERY_HEALTH_PROBES_AS_FILES: "true"
+      # The nautobot service runs the image's init (migrations, collectstatic,
+      # cache clear); the workers start after it is healthy and need none of
+      # it.  Skipping it also stops every worker restart from re-running it.
+      NAUTOBOT_DOCKER_SKIP_INIT: "true"
     depends_on:
       db:
         condition: service_healthy
@@ -156,6 +175,9 @@ services:
     <<: [*nautobot-build, *nautobot-env, *nautobot-depends, *nautobot-volumes, *default-logging]
     container_name: nautobot-celery-beat
     command: nautobot-server celery beat --loglevel INFO
+    environment:
+      # See celery_worker: init runs once, in the nautobot service.
+      NAUTOBOT_DOCKER_SKIP_INIT: "true"
     depends_on:
       db:
         condition: service_healthy
@@ -185,8 +207,12 @@ services:
     <<: *default-logging
     image: postgres:17-alpine
     container_name: nautobot-db
-    env_file:
-      - .env
+    # Only what PostgreSQL needs — not the whole .env (secret key, API
+    # tokens, SSO and AD secrets would all be visible in `docker inspect`).
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-nautobot}"
+      POSTGRES_USER: "${POSTGRES_USER:-nautobot}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
     volumes:
       - nautobot_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -212,18 +238,30 @@ services:
     <<: *default-logging
     image: valkey/valkey:8-alpine
     container_name: nautobot-redis
-    env_file:
-      - .env
+    # Only the password (setup.sh generates NAUTOBOT_REDIS_PASSWORD; the
+    # Nautobot containers send it).  Empty = no password, as before.
+    environment:
+      VALKEY_PASSWORD: "${NAUTOBOT_REDIS_PASSWORD:-}"
     # REDIS_MAXMEMORY is sourced from .env (default: 512mb — see env.example).
-    command: >
-      valkey-server
-      --appendonly yes
-      --maxmemory ${REDIS_MAXMEMORY:-512mb}
-      --maxmemory-policy allkeys-lru
+    # volatile-lru evicts only keys with a TTL (the cache), never the Celery
+    # broker's queues.  The password goes in on stdin ('-'), so it is not in
+    # the process list; docker-entrypoint.sh still drops to the valkey user.
+    command:
+      - sh
+      - -c
+      - |
+        set -- --appendonly yes --maxmemory "${REDIS_MAXMEMORY:-512mb}" --maxmemory-policy volatile-lru
+        if [ -n "$$VALKEY_PASSWORD" ]; then
+          exec docker-entrypoint.sh valkey-server - "$$@" <<EOF
+        requirepass $$VALKEY_PASSWORD
+        EOF
+        fi
+        exec docker-entrypoint.sh valkey-server "$$@"
     volumes:
       - nautobot_redis_data:/data
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      # valkey-cli exits 0 even on NOAUTH, so look for the PONG.
+      test: ["CMD-SHELL", "[ -z \"$$VALKEY_PASSWORD\" ] || export REDISCLI_AUTH=\"$$VALKEY_PASSWORD\"; valkey-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -237,7 +275,12 @@ services:
   # First boot takes several minutes while GitLab runs internal configuration.
   gitlab:
     <<: *default-logging
-    image: gitlab/gitlab-ce:latest
+    # Pin GITLAB_VERSION in .env (setup.sh writes it: the running version on
+    # an existing install, a tested release on a new one).  Unset keeps the
+    # old 'latest' so a pull never moves existing GitLab data to a new
+    # version.  Move one step at a time along GitLab's upgrade path, never
+    # backwards (GitLab can't downgrade).
+    image: gitlab/gitlab-ce:${GITLAB_VERSION:-latest}
     container_name: nautobot-gitlab
     profiles:
       - gitlab
@@ -299,28 +342,43 @@ services:
         set -e
         DB=/database/filebrowser.db
         if [ ! -f "$$DB" ]; then
+          if [ "$${#FB_PASSWORD}" -lt 12 ]; then
+            echo "firmware: FIRMWARE_ADMIN_PASSWORD in .env must be at least 12 characters (setup.sh --with-firmware generates one)" >&2
+            exit 1
+          fi
           echo "firmware: initialising Filebrowser database and admin user"
-          /bin/filebrowser -d "$$DB" config init
+          # Built under a temporary name and moved into place last, so a
+          # failed first run is retried in full instead of leaving a
+          # database without an admin user.
+          rm -f "$$DB.new"
+          /bin/filebrowser -d "$$DB.new" config init
           # World-readable files/dirs (0644/0755) so the read-only nginx
           # download service (which runs as a different uid) can serve them.
           # Firmware images are public artefacts pulled unauthenticated by
           # devices, so this is intentional, not a leak.
-          /bin/filebrowser -d "$$DB" config set --auth.method=json --root /srv --fileMode 0o644 --dirMode 0o755
-          /bin/filebrowser -d "$$DB" users add "$$FB_USERNAME" "$$FB_PASSWORD" --perm.admin
+          /bin/filebrowser -d "$$DB.new" config set --auth.method=json --root /srv --fileMode 0o644 --dirMode 0o755
+          /bin/filebrowser -d "$$DB.new" users add "$$FB_USERNAME" "$$FB_PASSWORD" --perm.admin
+          mv "$$DB.new" "$$DB"
         fi
         exec /bin/filebrowser -d "$$DB" -r /srv -a 0.0.0.0 -p 80
     environment:
       FB_USERNAME: "${FIRMWARE_ADMIN_USER:-admin}"
-      FB_PASSWORD: "${FIRMWARE_ADMIN_PASSWORD:?Set FIRMWARE_ADMIN_PASSWORD in .env (see env.example)}"
+      # Not guarded with ${VAR:?}: that would break every compose command
+      # (down included) on a .env without it.  Checked above, on first start.
+      FB_PASSWORD: "${FIRMWARE_ADMIN_PASSWORD:-}"
     volumes:
       - nautobot_firmware:/srv
       - nautobot_firmware_db:/database
     ports:
-      # Authenticated UI.  Bind to FIRMWARE_BIND_ADDRESS (default all
-      # interfaces); restrict to a management-interface IP for tighter control.
-      - "${FIRMWARE_BIND_ADDRESS:-0.0.0.0}:${FIRMWARE_FILEBROWSER_PORT:-8088}:80"
+      # Authenticated UI over plain HTTP: setup.sh writes
+      # FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 (use an SSH tunnel: ssh -L
+      # 8088:localhost:8088 <host>), or set a management-interface IP to
+      # reach it directly — the password then crosses that network
+      # unencrypted.  Unset (an .env from before it existed) keeps the old
+      # behaviour: the device-facing FIRMWARE_BIND_ADDRESS.
+      - "${FIRMWARE_ADMIN_BIND_ADDRESS:-${FIRMWARE_BIND_ADDRESS:-0.0.0.0}}:${FIRMWARE_FILEBROWSER_PORT:-8088}:80"
     healthcheck:
-      test: ["CMD", "/bin/filebrowser", "version"]
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -431,7 +489,7 @@ services:
   # NOTE on ./secrets: the stack's rule is "nothing writes secrets" — this
   # service is a deliberate exception.  It writes ONLY under
   # ./secrets/nodes/ (per-node Proxmox API tokens captured at firstboot) and
-  # reads ./secrets/root_password_hash.  The only other writer is the Celery
+  # reads ./secrets/root_password_hash — the only parts of ./secrets mounted.  The only other writer is the Celery
   # worker, into the same ./secrets/nodes/ (service-account tokens created by
   # the Host Baseline job); the web and beat containers mount it read-only.
   answer-service:
@@ -493,9 +551,8 @@ services:
       ANSWER_AUTH_TOKEN: "${ANSWER_AUTH_TOKEN:-}"
       # Device role required by the serial allowlist.
       NFV_ROLE: "${ANSWER_NFV_ROLE:-NFV}"
-      # Optional root authorized_keys file, one key per line.  Must be a path
-      # INSIDE the container — ./secrets is mounted at /secrets, e.g.
-      # /secrets/root_ssh_keys.  Empty = no keys.
+      # Optional root authorized_keys file, one key per line: empty (no keys)
+      # or /secrets/root_ssh_keys (= ./secrets/root_ssh_keys, mounted below).
       ROOT_SSH_KEYS_FILE: "${ANSWER_ROOT_SSH_KEYS_FILE:-}"
       # Credentials phone-home must come from the device's primary IP.  Set
       # false where published-port NAT rewrites the source IP (always on
@@ -518,16 +575,27 @@ services:
       # One-time-key store + install-report archive.  Losing it mid-install
       # strands a node between answer and phone-home — keep it durable.
       - nautobot_answer_data:/data
-      - ./secrets:/secrets
+      # Only what it uses (not all of ./secrets): it writes node tokens
+      # under nodes/ and reads the node root password hash and, optionally,
+      # root SSH keys (ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys).
+      # setup.sh creates both files so these mounts never turn into
+      # directories.  A single-file mount follows the file, not its name:
+      # after replacing either file, 'docker compose restart answer-service'.
+      - ./secrets/nodes:/secrets/nodes
+      - ./secrets/root_password_hash:/secrets/root_password_hash:ro
+      - ./secrets/root_ssh_keys:/secrets/root_ssh_keys:ro
       # TLS keypair (generate once; the cert's SHA256 fingerprint is baked
       # into prepared installer media — regenerating the cert means
-      # re-preparing the ISOs/PXE artifacts).  Git-ignored.
-      - ./answer-service/certs:/tls
+      # re-preparing the ISOs/PXE artifacts).  Git-ignored.  Read-only:
+      # setup.sh generates it.
+      - ./answer-service/certs:/tls:ro
       # Writable firmware storage for the media forge's publish step. Inert
       # unless ANSWER_FIRMWARE_PUBLISH_DIR points at it (/firmware-publish).
       - nautobot_firmware:/firmware-publish
     ports:
       - "${ANSWER_BIND_ADDRESS:-0.0.0.0}:${ANSWER_PORT:-8800}:8800"
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python3", "-c", "import ssl,urllib.request as u; u.urlopen('https://localhost:8800/healthz', context=ssl._create_unverified_context(), timeout=5)"]
       interval: 30s
@@ -570,9 +638,12 @@ services:
       # Days of accounting/access logs to keep (date-bucketed); 0 = keep all.
       TACACS_LOG_RETENTION_DAYS: "${TACACS_LOG_RETENTION_DAYS:-30}"
       # RFC 8907 §10.5.1: servers MUST support keys of at least 32 chars —
-      # setup.sh generates 32.  The :? guard fails fast on a hand-made .env.
-      TACACS_DEFAULT_KEY: "${TACACS_DEFAULT_KEY:?Set TACACS_DEFAULT_KEY in .env (see env.example)}"
-      TACACS_OPEN_DEFAULT: "${TACACS_OPEN_DEFAULT:-true}"
+      # setup.sh generates 32.  Not guarded with ${VAR:?} (that breaks every
+      # compose command, down included): entrypoint.py refuses to start
+      # without it.
+      TACACS_DEFAULT_KEY: "${TACACS_DEFAULT_KEY:-}"
+      # Catch-all client for unknown source IPs: off unless set to true.
+      TACACS_OPEN_DEFAULT: "${TACACS_OPEN_DEFAULT:-false}"
       # Active Directory (MAVIS LDAP backend) — all optional until field config.
       TACACS_AD_URLS: "${TACACS_AD_URLS:-}"
       LDAP_HOSTS: "${TACACS_AD_URLS:-}"
@@ -635,7 +706,7 @@ services:
   # dependency one-shot only runs on `up`, so teardown is never blocked while
   # `up` still fails immediately with a clear message.
   answer-service-preflight:
-    image: alpine:3.22
+    image: alpine:3.24
     container_name: answer-service-preflight
     profiles:
       - answer-service

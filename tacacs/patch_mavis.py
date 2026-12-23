@@ -5,29 +5,22 @@ Each patch replaces an exact upstream snippet that must occur exactly once;
 anything else fails the image build, so an EDS_COMMIT bump forces a re-check
 of every patch instead of silently shipping an unpatched module.
 
-  1. search-as-service: upstream re-binds the service account only if the
-     connection's last bind failed.  After a user's password check
-     (conn.rebind(user=<user DN>, password=<their password>)) the next
-     request in that MAVIS child re-binds AS THAT USER, so every failed login
-     costs the victim a SECOND bad-password count (lockout at half the
-     threshold), every child holding an old password fails a bind after a
-     password change, and searches run with the last user's rights.  Always
-     re-bind as the service account at the start of each request; on failure
-     drop the connection so the next request reconnects instead of crashing.
-  2. escape-filter: the username is .format()ed into the LDAP filter
-     unescaped (wildcards/filter injection; tac_plus-ng's username ACL blocks
-     most metacharacters end to end, this is defense in depth).
-  3. ad-skip-disabled: the AD user filter matched disabled accounts, so
+  1. ad-skip-disabled: the AD user filter matched disabled accounts, so
      authorization-only (INFO) lookups returned group membership, i.e.
      priv 15, for a disabled NetAdmins user.
-  4. bounded-pool: ServerPool(active=True) retries forever when every DC is
-     down, so MAVIS never answers and devices only fall back to `local` after
-     their own timeout.  One cycle, then a fast ERROR; an unreachable server
-     is skipped for 10 s.
-  5. pool-loop-timeout: ldap3 sleeps POOLING_LOOP_TIMEOUT (10 s) after a
-     failed pool cycle before giving up; 1 s keeps the error prompt
-     (render.py's `authentication fallback = deny` turns it into a TACACS
-     ERROR, on which devices fall through to `local`).
+
+Upstream has since adopted the other review fixes (EDS_COMMIT b5d0c7e).  REQUIRED
+lists the upstream code that carries each one; it must also occur exactly
+once, so a bump that drops or reshapes a fix fails the build the same way:
+
+  * service-account bind per request, user binds on their own connection
+    (a failed login no longer costs the victim a second AD bad-password count)
+  * LDAP filter escaping of the user name
+  * bounded server pool (one try per DC, then a fast ERROR) and no
+    POOLING_LOOP_TIMEOUT sleep after the last cycle
+  * TCP keepalive on the real socket (the old code broke every AD lookup)
+  * TLS_OPTIONS builds a real ldap3.Tls and validates by default
+    (entrypoint.py composes TLS_OPTIONS from the TACACS_AD_TLS_* settings)
 """
 import sys
 
@@ -35,39 +28,28 @@ PATH = sys.argv[1]
 src = open(PATH).read()
 
 PATCHES = [
-    ("search-as-service",
-     "\tif not conn.bind():\n"
-     "\t\tconn.rebind(user=LDAP_USER, password=LDAP_PASSWD)\n"
-     "\n"
-     "\tif not conn.bind():\n"
-     "\t\tD.write(MAVIS_FINAL, AV_V_RESULT_ERROR, \"LDAP bind failure.\")\n"
-     "\t\tcontinue\n",
-     "\ttry:\n"
-     "\t\tbound = conn.rebind(user=LDAP_USER, password=LDAP_PASSWD)\n"
-     "\texcept Exception:\n"
-     "\t\tbound = False\n"
-     "\tif not bound:\n"
-     "\t\tconn = None\n"
-     "\t\tD.write(MAVIS_FINAL, AV_V_RESULT_ERROR, \"LDAP bind failure.\")\n"
-     "\t\tcontinue\n"),
-    ("escape-filter-import",
-     "import os, sys, re, ldap3, time, calendar, socket\n",
-     "import os, sys, re, ldap3, time, calendar, socket\n"
-     "from ldap3.utils.conv import escape_filter_chars\n"),
-    ("escape-filter",
-     "search_filter=LDAP_FILTER.format(D.user),",
-     "search_filter=LDAP_FILTER.format(escape_filter_chars(D.user)),"),
     ("ad-skip-disabled",
      "LDAP_FILTER = '(&(objectclass=user)(sAMAccountName={}))'",
      "LDAP_FILTER = '(&(objectclass=user)(sAMAccountName={})"
      "(!(userAccountControl:1.2.840.113556.1.4.803:=2)))'"),
-    ("pool-loop-timeout",
-     '#ldap3.set_config_parameter("POOLING_LOOP_TIMEOUT", LDAP_CONNECT_TIMEOUT)',
-     'ldap3.set_config_parameter("POOLING_LOOP_TIMEOUT", 1)'),
-    ("bounded-pool",
-     "ldap3.ServerPool(None, ldap3.FIRST, active=True)",
-     "ldap3.ServerPool(None, ldap3.FIRST, active=1, exhaust=10)"),
 ]
+
+REQUIRED = [
+    ("service-account-bind", "bound = ldap_bind(conn)"),
+    ("separate-user-bind", "bound = user_bind(entry.entry_dn, D.password)"),
+    ("escape-filter", "search_filter=LDAP_FILTER.format(escape_filter_chars(D.user)),"),
+    ("bounded-pool", "ldap3.ServerPool(servers, ldap3.FIRST, active=1)"),
+    ("pool-loop-timeout", "ldap3.set_config_parameter('POOLING_LOOP_TIMEOUT', 0)"),
+    ("socket-keepalive", "c.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)"),
+    ("tls-options", 'tls = ldap3.Tls(**{"validate": ssl.CERT_REQUIRED, **tls_options})'),
+]
+
+for name, anchor in REQUIRED:
+    n = src.count(anchor)
+    if n != 1:
+        sys.exit(f"patch_mavis: upstream fix '{name}': found {n} times (expected 1); "
+                 "upstream changed, re-check it")
+    print(f"patch_mavis: upstream has {name}")
 
 for name, old, new in PATCHES:
     n = src.count(old)

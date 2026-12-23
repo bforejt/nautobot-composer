@@ -26,6 +26,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRETS_DIR="${SCRIPT_DIR}/secrets"
 CONTAINER_PATH="/opt/nautobot/secrets"
 NAUTOBOT_GID=999   # container group that gets read access (matches setup.sh)
+# Throwaway container for the chown/chmod fallback below.
+HELPER_IMAGE="${HELPER_IMAGE:-alpine:3.24}"
+
+# The temp file holds the secret: remove it on any exit before it is renamed
+# into place (error, Ctrl-C, kill).
+TMP=""
+cleanup_tmp() {
+    if [[ -n "$TMP" ]]; then rm -f "$TMP"; fi
+}
+trap cleanup_tmp EXIT
+trap 'exit 130' INT TERM
 
 usage() {
     cat <<'HELP'
@@ -73,8 +84,9 @@ ACTION="Created"
 # --- read the value ---------------------------------------------------------
 if [[ -t 0 ]]; then
     # Interactive: hidden prompt, typed twice to catch typos you can't see.
-    read -rs -p "Value for '${NAME}': " VALUE;  echo >&2
-    read -rs -p "Confirm value:        " CONFIRM; echo >&2
+    # IFS= keeps leading/trailing blanks — they are part of the secret.
+    IFS= read -rs -p "Value for '${NAME}': " VALUE;  echo >&2
+    IFS= read -rs -p "Confirm value:        " CONFIRM; echo >&2
     if [[ "$VALUE" != "$CONFIRM" ]]; then
         echo "ERROR: values do not match — nothing written." >&2
         exit 1
@@ -101,6 +113,7 @@ umask 037
 TMP="$(mktemp "${TARGET}.XXXXXX")"
 printf '%s' "$VALUE" > "$TMP"
 mv -f "$TMP" "$TARGET"
+TMP=""
 
 # Group ownership for the container user (GID 999).  Direct chgrp only works
 # if the invoking user is a member of that group, which is rare on a host —
@@ -108,10 +121,10 @@ mv -f "$TMP" "$TARGET"
 # the container may chown host files through the bind mount; no sudo needed).
 if ! chgrp "$NAUTOBOT_GID" "$TARGET" 2>/dev/null; then
     docker run --rm -v "${SECRETS_DIR}:/secrets" \
-        alpine chown "$(id -u):${NAUTOBOT_GID}" "/secrets/${NAME}"
+        "$HELPER_IMAGE" chown "$(id -u):${NAUTOBOT_GID}" "/secrets/${NAME}"
 fi
 chmod 640 "$TARGET" 2>/dev/null || \
-    docker run --rm -v "${SECRETS_DIR}:/secrets" alpine chmod 640 "/secrets/${NAME}"
+    docker run --rm -v "${SECRETS_DIR}:/secrets" "$HELPER_IMAGE" chmod 640 "/secrets/${NAME}"
 
 echo "${ACTION}: ${TARGET}  (mode 640, group ${NAUTOBOT_GID})"
 echo
