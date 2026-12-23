@@ -107,7 +107,7 @@ nautobot-composer/
 ├── docker-compose.override.prod.yml.example  # Production overlay (Caddy TLS + resource limits)
 ├── firmware/                 # Firmware server config (profile: firmware)
 │   ├── nginx/                #   Dockerfile, server template, startup scripts, upload page
-│   ├── jobs/                 #   "Firmware: Upload Link" Job (bind-mounted into the Jobs directory)
+│   ├── jobs/                 #   Upload Link, Report and Remove Files Jobs (bind-mounted into the Jobs directory)
 │   └── certs/                #   TLS material (generated/real; gitignored)
 ├── tacacs/                   # TACACS+ server config (profile: tacacs)
 │   ├── Dockerfile            #   tac_plus-ng built from a pinned commit + AD/MAVIS backend
@@ -406,6 +406,7 @@ What `setup.sh` changes on an existing install:
 
 Also new in this version, whether or not you re-run `setup.sh`:
 
+- **Firmware: Report and Firmware: Remove Files** are two new jobs, there when the firmware profile is in `.env` (see [Report and remove files](#report-and-remove-files)). They work on the firmware volume, so `docker compose up -d` recreates the web and worker containers with it. If upload links already work here, nothing needs a rebuild. With `FIRMWARE_UPLOAD_TOKEN=off` or an older `firmware-download` image, rebuild that image (`./setup.sh --build --start`), or Remove Files can't delete. Installs without the firmware server get the volume too (`<project>_nautobot_firmware`), empty and unused.
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
@@ -504,7 +505,7 @@ Fresh installations via `./setup.sh` on a new host are unaffected — they just 
 | `gitlab_config` | `/etc/gitlab` | GitLab configuration (opt-in) |
 | `gitlab_logs` | `/var/log/gitlab` | GitLab logs (opt-in) |
 | `gitlab_data` | `/var/opt/gitlab` | GitLab repositories and data (opt-in) |
-| `nautobot_firmware` | `/srv` | Firmware images — shared by the Filebrowser UI and the nginx endpoint (downloads, and uploads by signed link). Opt-in |
+| `nautobot_firmware` | `/srv`, and `/firmware` in the web (read-only) and worker containers | Firmware images — shared by the Filebrowser UI, the nginx endpoint (downloads, and uploads by signed link) and the firmware jobs. Created on every install; empty without the firmware server |
 | `nautobot_firmware_db` | `/database` | Filebrowser's user/settings database, kept off the shared volume so it is never served. Opt-in |
 | `nautobot_tacacs` | `/var/lib/tac_plus-ng` | TACACS+ rendered last-good config + accounting logs. Opt-in |
 
@@ -707,7 +708,7 @@ docker compose --profile firmware up -d
 
 The two services join the same Compose network as Nautobot, so the Celery worker can reach the download endpoint when it validates registered images (see [Register in Nautobot](#register-an-image-in-nautobot)).
 
-> **`reset.sh` interaction:** a reset destroys the opt-in add-ons too — by default `./reset.sh` stops the firmware containers, removes the `nautobot_firmware*` volumes (**your uploaded images are deleted**), and removes the built `firmware-download` image, exactly as it does for the core stack and GitLab. To reset everything *except* the firmware server, pass `--keep-firmware` (its containers keep running through the reset); see also `--keep-gitlab`, `--keep-answer-service`, and `--keep-env`, and use `--dry-run` to preview. One caveat: `--keep-firmware` without `--keep-env` preserves the Filebrowser database while `setup.sh` regenerates `.env` with a *new* admin password — the old password remains the valid one. To remove just the firmware services yourself while leaving the rest of the stack running, use `docker compose --profile firmware rm -sf firmware-filebrowser firmware-download`; to also wipe the stored firmware, add `docker volume rm <project>_nautobot_firmware <project>_nautobot_firmware_db` (the project prefix defaults to the directory name, e.g. `nautobot-composer`).
+> **`reset.sh` interaction:** a reset destroys the opt-in add-ons too — by default `./reset.sh` stops the firmware containers, removes the `nautobot_firmware*` volumes (**your uploaded images are deleted**), and removes the built `firmware-download` image, exactly as it does for the core stack and GitLab. To reset everything *except* the firmware server, pass `--keep-firmware` (its containers keep running through the reset); see also `--keep-gitlab`, `--keep-answer-service`, and `--keep-env`, and use `--dry-run` to preview. One caveat: `--keep-firmware` without `--keep-env` preserves the Filebrowser database while `setup.sh` regenerates `.env` with a *new* admin password — the old password remains the valid one. To remove just the firmware services yourself while leaving the rest of the stack running, use `docker compose --profile firmware rm -sf firmware-filebrowser firmware-download`; to also wipe the stored firmware, remove the two containers that mount it first (`docker compose rm -sf nautobot celery_worker`), then `docker volume rm <project>_nautobot_firmware <project>_nautobot_firmware_db` (the project prefix defaults to the directory name, e.g. `nautobot-composer`) and `docker compose up -d`.
 
 ### Log in and upload
 
@@ -731,8 +732,8 @@ A Nautobot Job can make a link for uploading one file from your browser, with no
 What to know:
 
 - **Who can use a link:** anyone who has it and can reach the HTTPS port, including anyone who can view the job result or the `nautobot-celery-worker` container log. It is not tied to a user, and `FIRMWARE_ALLOWED_CIDRS` does not apply to it. Allow only people you trust to run the job.
-- **What a link can do:** create that one file. It can't replace, delete or list anything. It must be used within 30 minutes; an upload that has started may take longer.
-- **Existing names are refused** (`409`). To replace a file, delete it in Filebrowser first. One gap: if two uploads of the same new name run at the same time, the one that finishes last wins.
+- **What a link can do:** create that one file. It can't replace, delete or list anything. The upload must start within 10 minutes; one that has started may take longer.
+- **Existing names are refused** (`409`). To replace a file, delete it with [Remove Files](#report-and-remove-files) first. One gap: if two uploads of the same new name run at the same time, the one that finishes last wins.
 - **Filebrowser** can rename and delete files uploaded by link. The `.incoming` folder it shows holds uploads in progress; leave it alone (if it gets deleted, uploads fail with `500` until `docker restart nautobot-firmware-download`).
 - **Limit:** 8 GB per file. There is no checksum check: compare the file with the vendor's checksum, for example with `verify /md5` on the device.
 - **Certificate:** with the default self-signed certificate the browser shows a warning first. Someone who can intercept that connection could change the upload, so install a certificate your browsers trust (see [TLS](#tls)) outside a lab.
@@ -741,6 +742,26 @@ What to know:
 - **Turn it off:** `setup.sh` generates the token again while the firmware profile is on, so to keep uploads off set `FIRMWARE_UPLOAD_TOKEN=off` and run `docker compose up -d`. The job goes away too. If you turn off the firmware server with `--without-firmware`, empty the token as well, or the job stays without a server behind it.
 
 If the page or the job is missing, `docker logs nautobot-firmware-download` says whether uploads are on, and why not.
+
+### Report and remove files
+
+Two more Nautobot Jobs look after the stored files. They are there whenever `firmware` is in `COMPOSE_PROFILES` in `.env`, also with `FIRMWARE_UPLOAD_TOKEN=off`. Enable them once under **Jobs → Jobs**.
+
+- **Firmware: Report** changes nothing. It logs every file with its size, date, URL and whether a Software Image File in Nautobot points at it. Warnings are for a wrong size, a record whose file is missing and, with **Check checksums** ticked, a wrong checksum. The result shows the free disk space.
+- **Firmware: Remove Files** lists the files you may delete, with a box for each. Tick files and run it to see what would go; tick **Delete the selected files** as well to delete them. There is no undo. If one ticked file can't be deleted any more, none is.
+
+What to know:
+
+- **"Not in Nautobot" does not mean unused.** Files for manual upgrades are never registered. The jobs don't guess; you decide.
+- **Never listed for deletion:**
+  - files that a Software Image File points at, by name or URL, whatever server the URL names. Change or delete the record first; the job never changes records.
+  - files that neither an upload link nor Filebrowser put there, such as the answer service's ISOs or files copied in as root. The answer service's own files are not handled here.
+  - files in folders, hidden files, links, and names with control characters or broken encoding.
+- **Uploads still running in Filebrowser** are listed like finished files. Uploads by link are not. A download that is running when its file is deleted still finishes.
+- **Who can run them:** anyone allowed to run the job can delete any listed file, and anyone allowed to view it can get the list through the REST API. You can require approval for the job in Nautobot. A run that waits for approval or a schedule goes by file name, so it also deletes a newer file with that name.
+- **Any Job on the worker can now change firmware files,** not only these two, because the worker has the volume mounted. Only sync Job repositories you trust, and put a checksum on your Software Image Files.
+- **"The worker may not write to the firmware volume"**: rebuild and restart the download service with `docker compose up -d --build --force-recreate firmware-download`. It gives the worker access when it starts.
+- **Still only in Filebrowser:** renaming, folders and the files in them, files over 8 GB, and several uploads at once.
 
 ### Device download URL
 

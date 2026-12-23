@@ -23,6 +23,17 @@ off() {
 
 rm -f "$OUT"
 
+# The Report and Remove Files Jobs (firmware/jobs) and nginx work next to
+# Filebrowser (owner, uid 1000) through the nginx group, with uploads on or
+# off.  On a volume nothing has used yet /srv belongs to root and Filebrowser
+# could not write to it: the chown can go when Filebrowser goes.  The folder
+# keeps the volume from being empty: Docker would reset the owner of an empty
+# one for the next new container.  This fails on a read-only mount; uploads
+# check it again below.
+if [ "$(stat -c %u /srv)" = 0 ]; then chown 1000 /srv 2>/dev/null; fi
+chgrp nginx /srv 2>/dev/null && chmod g+rwx /srv 2>/dev/null
+mkdir -p "$INCOMING" 2>/dev/null
+
 # Same rule as TOKEN_RE in firmware/jobs/__init__.py, so the Job is only
 # there when its links can work.
 TOKEN="${FIRMWARE_UPLOAD_TOKEN:-}"
@@ -35,14 +46,9 @@ esac
 # Partial uploads wait here, on the same filesystem, so the last step is a
 # rename and /images/ never serves half a file (dotfiles are denied there).
 # Anything left over is from an upload cut off by the last stop.
-mkdir -p "$INCOMING" 2>/dev/null && chown nginx:nginx "$INCOMING" 2>/dev/null && chmod 700 "$INCOMING" \
+chown nginx:nginx "$INCOMING" 2>/dev/null && chmod 700 "$INCOMING" \
     || off "/srv is not writable; the firmware volume must be mounted read-write"
 rm -f "$INCOMING"/*
-
-# nginx (group) may add files next to Filebrowser's (owner, uid 1000).  On a
-# volume nothing has used yet /srv belongs to root and Filebrowser could not
-# write to it: the chown can go when Filebrowser goes.
-if [ "$(stat -c %u /srv)" = 0 ]; then chown 1000 /srv; fi
 chgrp nginx /srv && chmod g+rwx /srv || off "could not make /srv writable for nginx"
 
 # The name pattern is quoted because of its braces.  It has no "/", so files

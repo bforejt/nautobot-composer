@@ -76,7 +76,11 @@ docker run --rm -v "$NAME:/srv" --entrypoint sh "$NAME" -c \
 echo "Upload off, device downloads on"
 for bad in "" short "$(printf 'a%.0s' $(seq 1 31))" "$(printf 'a%.0s' $(seq 1 129))" "${TOKEN};" "${TOKEN} x"; do
     start "$bad"; upload_is_off "token of ${#bad} characters" "$bad"
+    report "/srv group and mode, for the worker" "101 775" "$(docker exec "$NAME" stat -c '%g %a' /srv)"
+    report "/srv is not empty then" 0 "$(docker exec "$NAME" test -d /srv/.incoming; echo $?)"
+    docker exec "$NAME" sh -c 'chgrp 1000 /srv && chmod 755 /srv'
 done
+report "nginx group (group_add in docker-compose.yml)" 101 "$(docker exec "$NAME" id -g nginx)"
 VOLUME_MODE=:ro; start "$TOKEN"; upload_is_off "read-only volume" "$TOKEN"; VOLUME_MODE=""
 sed 's/dav_methods PUT/no_such_directive/' "$SRC/30-render-upload.sh" > "$TMP/broken.sh"; chmod +x "$TMP/broken.sh"
 start "$TOKEN" -v "$TMP/broken.sh:/docker-entrypoint.d/30-render-upload.sh:ro"; upload_is_off "rejected upload config" "$TOKEN"
