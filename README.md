@@ -3,13 +3,30 @@
 Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0 through 3.3 and 2.4 via the `setup.sh -v` flag (default: 3.3).
 
 > [!IMPORTANT]
-> **`main` has changed significantly since version 1.0.** We tried to keep it backwards compatible with existing installs, but that is **not guaranteed**.
+> **`main` has changed a lot since version 1.0. Decide before you pull it:**
 >
-> - **To keep using the same code, switch to 1.0** (tag `v1.0.0`) instead of pulling `main`: `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
-> - **`main` always has the latest state.** Before pulling it, take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab environment first. See [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
-> - If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+> - **To keep things as they are, use 1.0** (tag `v1.0.0`): `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
+> - **To move to `main`, read the changes below first.** We tried to keep it compatible with existing installs, but that is **not guaranteed**. Take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab first. The full list and the steps are in [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
 >
-> Even with those precautions, this software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
+> If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+>
+> **New since 1.0**
+>
+> - [Entra ID sign-in](#entra-id-sso-optional) (OIDC or SAML) with group sync. Needs Nautobot 2.4.49+ or 3.3.1+.
+> - [`setup.sh --upgrade`](#upgrade-nautobot-patch-release) for patch releases, with a backup and rollback steps, and [`setup.sh --cert`](#web-tls-certificate) to install your own web certificate.
+> - Firmware jobs: [upload from the browser by link](#upload-by-link), and [report on or remove files](#report-and-remove-files).
+> - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets).
+>
+> **Works differently from 1.0**
+>
+> - **After the pull:** the first `docker compose up -d` recreates the Nautobot, database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data is kept). Login cookies are HTTPS-only.
+> - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, the firmware admin UI listens on localhost only, and GitLab is pinned to the version you run.
+> - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
+> - **TACACS+:** devices without a tag in Nautobot are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login.
+> - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
+> - **`reset.sh`** refuses to touch volumes that belong to another checkout.
+>
+> This software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
 
 ## Stack Components
 
@@ -418,7 +435,7 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Updating this repository on an existing install
 
-Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the web, database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the Nautobot (web, worker and beat), database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
 
 To get the new, safer settings, run `./setup.sh --build --start --wait`. No other flags are needed: the choices earlier runs made (version, add-ons, SSO and so on) are stored in `.env` and read from there. Or run a plain `./setup.sh` to review `.env` first, then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
 
@@ -435,8 +452,9 @@ Also new in this version, whether or not you re-run `setup.sh`:
 
 - **Firmware: Report and Firmware: Remove Files** are two new jobs, there when the firmware profile is in `.env` (see [Report and remove files](#report-and-remove-files)). They work on the firmware volume, so `docker compose up -d` recreates the web and worker containers with it. If upload links already work here, nothing needs a rebuild. With `FIRMWARE_UPLOAD_TOKEN=off` or an older `firmware-download` image, rebuild that image (`./setup.sh --build --start`), or Remove Files can't delete. Installs without the firmware server get the volume too (`<project>_nautobot_firmware`), empty and unused.
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
-- **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
+- **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
+- **Valkey evicts only cached data** when it reaches `REDIS_MAXMEMORY` (`volatile-lru`, was `allkeys-lru`), never queued jobs.
 - **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
 - **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
 - **Helper images** are now `alpine:3.24`, used by the scripts (`HELPER_IMAGE` overrides it) and by the answer service's preflight container. On a host without registry access, load `alpine:3.24` first.
