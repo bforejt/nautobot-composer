@@ -9,7 +9,7 @@
 # The Dockerfile also pins nautobot core via a constraints file to prevent
 # silent upgrades.
 #
-# To add an App:
+# To add an App (for those under "Optional apps" below, use ./setup.sh --with-apps):
 #   1. Uncomment or add the pip package below.
 #   2. Add the app's Python module name to PLUGINS in nautobot_config.py.
 #   3. Rebuild:  docker compose build --no-cache && docker compose up -d
@@ -44,8 +44,12 @@ nautobot-firewall-models>=3.0.0,<4.0.0
 # --- Circuit Maintenance ---
 nautobot-circuit-maintenance>=3.1.0,<4.0.0
 
-# --- Design Builder ---
-nautobot-design-builder>=3.0.0,<4.0.0
+# --- Optional apps: ./setup.sh --with-apps=<name>[,<name>] (README: Optional Apps) ---
+# "#@<name> <pip requirement>" is installed only when <name> is in NAUTOBOT_APPS
+# (.env).  To offer another one: add a line here in both requirements files,
+# and its Python module to OPTIONAL_APPS in nautobot_config.py.
+#@design-builder nautobot-design-builder>=3.0.0,<4.0.0
+#@secrets-aws nautobot-secrets-providers[aws]>=4.0.0,<5.0.0
 
 # --- Device Onboarding ---
 nautobot-device-onboarding>=5.0.0,<6.0.0

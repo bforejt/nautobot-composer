@@ -69,6 +69,12 @@ PROJECT_NAME="$(echo "${PROJECT_NAME:-$PROJECT_DIR}" | tr '[:upper:]' '[:lower:]
 # the Nautobot image pin (which --rebuild keeps unless -v is given).
 PREV_PROFILES="$(env_value COMPOSE_PROFILES | tr -d ' ')"
 PREV_PIN="$(env_value NAUTOBOT_VERSION)"
+# Optional apps, in the form setup.sh --with-apps takes.  No line = an .env
+# from before that switch, whose image had Design Builder.
+PREV_APPS="$(env_value NAUTOBOT_APPS | tr '[:upper:]' '[:lower:]' | tr -s ', \t' ',' | sed 's/^,//; s/,$//')"
+if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_APPS=' "$ENV_FILE"; then
+    PREV_APPS="design-builder"
+fi
 
 # The same files a plain `docker compose` in this directory uses (as in
 # setup.sh): docker-compose.yml plus docker-compose.override.yml when present.
@@ -302,6 +308,18 @@ if [[ "$REBUILD" != true ]]; then
         usage >&2
         exit 1
     fi
+elif [[ "$KEEP_ENV" != true ]]; then
+    # setup.sh would refuse an unknown app only after everything is deleted.
+    KNOWN_APPS=" $(cat "${SCRIPT_DIR}"/requirements-*.x.txt | sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' | tr '\n' ' ')"
+    set -f   # split on purpose; a '*' in .env must not match files
+    for app in ${PREV_APPS//,/ }; do
+        if [[ "$KNOWN_APPS" != *" $app "* ]]; then
+            echo "ERROR: NAUTOBOT_APPS in .env names '${app}', which is not an optional app" >&2
+            echo "       (README: Optional Apps).  Remove it there.  Nothing was changed." >&2
+            exit 1
+        fi
+    done
+    set +f
 fi
 
 # The tier guard reads NAUTOBOT_ENV from .env.  A .env that exists but cannot
@@ -1031,6 +1049,10 @@ if [[ "$REBUILD" == true ]]; then
     # the exec.  Older bash (e.g. macOS's bundled 3.2) treats expansion of an
     # empty array under `set -u` as an unbound-variable error; both forms above
     # are bash 3.2-safe and emit nothing when the array is empty.
+    # With --keep-env, setup.sh reads the optional apps from .env itself.
+    if [[ "$KEEP_ENV" != true && -n "$PREV_APPS" ]]; then
+        SETUP_PROFILE_ARGS+=( "--with-apps=${PREV_APPS}" )
+    fi
     # SETUP_PROFILE_ARGS re-enables the profiles captured from the old .env
     # (harmlessly redundant with --keep-env, where .env still has them).
     echo "Running setup.sh ${SETUP_VERSION_ARGS[*]:-} ${SETUP_PYTHON_ARGS[*]:-} ${SETUP_PROFILE_ARGS[*]:-} --build --start --wait..."

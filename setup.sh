@@ -61,6 +61,10 @@ PROFILE_TACACS=""
 # Entra ID SSO switch (--with-sso[=oidc|saml] / --without-sso).  Empty = leave
 # NAUTOBOT_SSO_BACKEND in .env untouched; oidc/saml/off = set or clear it.
 SSO_MODE=""
+# Optional Nautobot apps to add / remove (--with-apps= / --without-apps=),
+# comma-separated.  Empty = keep the NAUTOBOT_APPS list in .env.
+APPS_ADD=""
+APPS_DEL=""
 # Explicit device-facing firmware base URL (--firmware-url).  Empty = derive
 # from the host's primary IP where needed (see FIRMWARE_BASE_URL handling).
 FIRMWARE_URL=""
@@ -192,6 +196,20 @@ while [[ $# -gt 0 ]]; do
             SSO_MODE="$new"
             shift
             ;;
+        --with-apps|--with-apps=*|--without-apps|--without-apps=*)
+            new="${1#*=}"
+            re='^[a-z0-9-]+(,[a-z0-9-]+)*$'
+            if [[ "$1" != *=* || ! "$new" =~ $re ]]; then
+                echo "ERROR: $1 — give a comma-separated list, e.g. ${1%%=*}=secrets-aws,design-builder" >&2
+                exit 1
+            fi
+            if [[ "$1" == --with-apps=* ]]; then
+                APPS_ADD="${APPS_ADD},${new}"
+            else
+                APPS_DEL="${APPS_DEL},${new}"
+            fi
+            shift
+            ;;
         --enable-forge|--disable-forge)
             new=$([[ "$1" == --disable-* ]] && echo off || echo on)
             if [[ -n "$FORGE" && "$FORGE" != "$new" ]]; then
@@ -241,6 +259,7 @@ while [[ $# -gt 0 ]]; do
 Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--with-answer-service] [--answer-service-version TAG]
                   [--with-tacacs] [--with-sso[=oidc|saml]] [--firmware-url URL]
+                  [--with-apps=LIST] [--without-apps=LIST]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
        ./setup.sh --upgrade[=X.Y.Z] [--dry-run]
@@ -340,6 +359,16 @@ Options:
                           a required AAD_* value is empty
       --without-sso       Disable SSO (clears NAUTOBOT_SSO_BACKEND; the
                           AAD_* values are kept).  Local logins work either way
+      --with-apps=LIST    Add optional Nautobot apps, comma-separated:
+                            secrets-aws     read Secrets from AWS Secrets
+                                            Manager and Parameter Store
+                            design-builder  Design Builder
+                          Kept in .env (NAUTOBOT_APPS).  Apps are installed
+                          when the image is built, so add --build --start
+                          (README: Optional Apps)
+      --without-apps=LIST
+                          Remove optional apps.  Read "Removing an app" in the
+                          README first: an app's data stays in the database
       --firmware-url URL  Device-facing firmware download base URL, written
                           to .env as FIRMWARE_BASE_URL and passed through to
                           the Nautobot worker (used by the nautobot-upgrades
@@ -428,7 +457,7 @@ if [[ -n "$CERT_CHAIN_SRC" && "$CERT_MODE" != true ]]; then
 fi
 if [[ "$CERT_MODE" == true ]]; then
     if [[ "$UPGRADE" == true || "$DO_BUILD" == true || "$DO_START" == true || "$DRY_RUN" == true \
-          || "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true || -n "$SSO_MODE" \
+          || "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true || -n "$SSO_MODE$APPS_ADD$APPS_DEL" \
           || -n "$PROFILE_GITLAB$PROFILE_FIRMWARE$PROFILE_ANSWER_SERVICE$PROFILE_TACACS" \
           || -n "$FORGE$NFV_JOBS$NFV_SECRETS$FIRMWARE_URL$ASVC_PIN" ]]; then
         echo "ERROR: --cert runs on its own (it only touches certs/ and restarts nautobot)." >&2
@@ -445,6 +474,11 @@ if [[ "$UPGRADE" == true ]]; then
         echo "ERROR: --upgrade stays on the train and Python version in .env, so it takes" >&2
         echo "       no -v / -p.  To change trains: ./setup.sh -v <train> --build --start --wait" >&2
         echo "       (README: Upgrade Nautobot (major version))." >&2
+        exit 1
+    fi
+    if [[ -n "$APPS_ADD$APPS_DEL" ]]; then
+        echo "ERROR: --upgrade takes no --with-apps / --without-apps.  Change apps in a run of" >&2
+        echo "       their own: ./setup.sh --with-apps=LIST --build --start --wait" >&2
         exit 1
     fi
     # An upgrade is build + start + wait; see the "Patch upgrade" block.
@@ -1544,6 +1578,56 @@ if [[ -n "$SSO_BACKEND" ]]; then
     fi
 fi
 
+# Optional apps (--with-apps= / --without-apps=): work out the new list and
+# refuse unknown names before writing; [4/7] stores it.  The known names are
+# the "#@<name>" lines of this major's requirements file, or of the one in use
+# when the version in .env has none (e.g. "latest").
+apps_has() { [[ " $1 " == *" $2 "* ]]; }   # apps_has "LIST" NAME
+apps_list() { printf '%s' "$1" | tr '[:upper:],\t' '[:lower:]  '; }
+APPS_FILE="${SCRIPT_DIR}/requirements-${NAUTOBOT_VERSION%%.*}.x.txt"
+[[ -f "$APPS_FILE" ]] || APPS_FILE="${SCRIPT_DIR}/requirements.txt"
+APPS_KNOWN="$(sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' "$APPS_FILE" 2>/dev/null | sort -u | tr '\n' ' ' || true)"
+APPS_OLD="$(apps_list "$(env_value NAUTOBOT_APPS)")"
+if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_APPS=' "$ENV_FILE"; then
+    # .env from before the switch: that install has Design Builder.  Keep it.
+    if apps_has "$APPS_KNOWN" design-builder; then APPS_OLD="design-builder"; fi
+fi
+APPS_ADD="$(apps_list "$APPS_ADD")"
+APPS_DEL="$(apps_list "$APPS_DEL")"
+set -f   # the lists are split on purpose; a '*' in .env must not match files
+for app in $APPS_ADD; do
+    if apps_has "$APPS_DEL" "$app"; then
+        echo "ERROR: '${app}' is in both --with-apps and --without-apps.  Nothing was changed." >&2
+        exit 1
+    fi
+done
+for app in $APPS_OLD $APPS_ADD $APPS_DEL; do
+    # A name that .env has and this run removes may be unknown.
+    if ! apps_has "$APPS_KNOWN" "$app" && ! { apps_has "$APPS_OLD" "$app" && apps_has "$APPS_DEL" "$app"; }; then
+        echo "ERROR: '${app}' is not an optional app for Nautobot ${NAUTOBOT_VERSION%%-*}.  Known: ${APPS_KNOWN:-none}" >&2
+        echo "       Other apps are added by hand (README: Installing Nautobot Apps)." >&2
+        if apps_has "$APPS_OLD" "$app"; then
+            echo "       It comes from the NAUTOBOT_APPS line in .env; remove it there." >&2
+        fi
+        echo "       Nothing was changed." >&2
+        exit 1
+    fi
+done
+set +f
+APPS_NEW=""; APPS_CHANGED=false
+for app in $APPS_KNOWN; do
+    if apps_has "$APPS_DEL" "$app"; then
+        if apps_has "$APPS_OLD" "$app"; then
+            APPS_CHANGED=true
+            echo "  WARNING: removing the app ${app}.  Its data stays in the database, and what uses" >&2
+            echo "           it stops working (README: Optional Apps, Removing an app)." >&2
+        fi
+    elif apps_has "$APPS_OLD $APPS_ADD" "$app"; then
+        APPS_NEW="${APPS_NEW:+${APPS_NEW},}${app}"
+        if ! apps_has "$APPS_OLD" "$app"; then APPS_CHANGED=true; fi
+    fi
+done
+
 # Web certificate pre-check: half a pair in certs/ would stop the run at
 # [6/7] (setup.sh never generates over it), so refuse before writing.
 if [[ ( -s "$CERT_FILE" && ! -s "$CERT_KEY" ) || ( -s "$CERT_KEY" && ! -s "$CERT_FILE" ) ]] \
@@ -1890,6 +1974,11 @@ COMPOSE_PROFILES=
 # Image tag for the upstream Nautobot base image.  Read at build time as
 # a docker compose build-arg.  Set or changed via 'setup.sh -v <version>'.
 NAUTOBOT_VERSION=${NAUTOBOT_IMAGE_TAG}
+
+# Optional Nautobot apps, installed when the image is built.  Set with
+# ./setup.sh --with-apps=LIST / --without-apps=LIST (README: Optional Apps).
+# Keep the line: empty = none, no line = Design Builder.
+NAUTOBOT_APPS=${APPS_NEW}
 
 NAUTOBOT_SECRET_KEY=${SECRET_KEY}
 NAUTOBOT_ALLOWED_HOSTS=*
@@ -2506,6 +2595,30 @@ if [[ ",${NEW_PROFILES}," == *,gitlab,* && -z "$(env_value GITLAB_VERSION)" ]]; 
             printf '\nGITLAB_VERSION=%s\n' "$GL_PIN" >> "$ENV_FILE"
         fi
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# Optional apps (--with-apps= / --without-apps=)
+# ---------------------------------------------------------------------------
+# The list was worked out before anything was written; this only stores it.
+if ! grep -qE '^NAUTOBOT_APPS=' "$ENV_FILE"; then   # .env from before the switch
+    cat >> "$ENV_FILE" <<EOF
+
+# Optional Nautobot apps, installed when the image is built.  Set with
+# ./setup.sh --with-apps=LIST / --without-apps=LIST (README: Optional Apps).
+# Keep the line: empty = none, no line = Design Builder.
+NAUTOBOT_APPS=${APPS_NEW}
+EOF
+    if apps_has "${APPS_NEW//,/ }" design-builder; then
+        MIGRATION_NOTES+=("Design Builder is now an optional app; this install keeps it (NAUTOBOT_APPS in .env).  README: Optional Apps.")
+    fi
+elif [[ "$APPS_NEW" != "$(env_value NAUTOBOT_APPS)" ]]; then
+    set_env_var NAUTOBOT_APPS "$APPS_NEW"
+fi
+echo "  .env: optional apps: '${APPS_NEW:-none}'"
+if [[ "$APPS_CHANGED" == true && "$DO_BUILD" != true ]]; then
+    echo "  NOTE: apps are installed when the image is built, so this changes nothing yet."
+    echo "        Apply it with:  ./setup.sh --build --start --wait"
 fi
 
 # ---------------------------------------------------------------------------

@@ -141,7 +141,7 @@ nautobot-composer/
 
 ## Included Apps
 
-The project includes version-specific requirements files (`requirements-2.x.txt`, `requirements-3.x.txt`) with compatible App pins for each Nautobot major version. `setup.sh` copies the correct file to `requirements.txt` based on the `-v` flag.
+The project includes version-specific requirements files (`requirements-2.x.txt`, `requirements-3.x.txt`) with compatible App pins for each Nautobot major version. `setup.sh` links `requirements.txt` to the correct file based on the `-v` flag.
 
 The default (3.x) image ships with these Nautobot Apps:
 
@@ -154,11 +154,36 @@ The default (3.x) image ships with these Nautobot Apps:
 | BGP Models | `nautobot-bgp-models` | BGP peering and routing model extensions |
 | Firewall Models | `nautobot-firewall-models` | Firewall policy and rule modeling |
 | Circuit Maintenance | `nautobot-circuit-maintenance` | Circuit maintenance notification parsing |
-| Design Builder | `nautobot-design-builder` | Network design automation |
 
 Additional apps (e.g., ChatOps) are available as commented entries in `requirements.txt`.
 
+### Optional Apps
+
+| Name | Package | Purpose |
+|------|---------|---------|
+| `secrets-aws` | `nautobot-secrets-providers[aws]` | Read Secrets from AWS Secrets Manager and Parameter Store ([AWS secrets](#aws-secrets)) |
+| `design-builder` | `nautobot-design-builder` | Network design automation |
+
+```bash
+./setup.sh --with-apps=secrets-aws --build --start --wait
+```
+
+Give several names separated by commas. The list is kept in `.env` (`NAUTOBOT_APPS`), so later runs and upgrades keep it. Apps are installed when the image is built: without `--build`, the change waits for the next build. That build installs the other apps again too, at the newest release their version ranges allow.
+
+**Removing an app.** `./setup.sh --without-apps=<name> --build --start --wait` takes it out of the image. Its data stays in the database:
+
+- **`design-builder`:** Nautobot starts without it, but can't delete a job result that a design run refers to. To avoid that, drop its tables first, **while it is still installed**. This deletes Design Builder's record of its deployments, not the objects the designs created:
+
+  ```bash
+  docker compose exec nautobot nautobot-server migrate nautobot_design_builder zero
+  ```
+
+  Already removed it? Add it back with `--with-apps=design-builder --build --start --wait`, then do the two steps in order. A restored backup from an install that had it behaves the same way.
+- **`secrets-aws`:** Secret records that use an AWS provider stop working. Point them at another provider first. On Nautobot 2.4 it needs Python 3.12 or older.
+
 ## Installing Nautobot Apps
+
+For the apps under [Optional Apps](#optional-apps), use `--with-apps`. Add any other app by hand:
 
 1. Add the pip package name to `requirements.txt`:
    ```
@@ -187,6 +212,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
 | `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
+| `NAUTOBOT_APPS` | [Optional apps](#optional-apps) in the image, e.g. `secrets-aws`. Set with `setup.sh --with-apps=` / `--without-apps=` |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
 | `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
@@ -265,7 +291,7 @@ The file is also `COPY`ed into the image by the Dockerfile as a fallback, so rem
 | `templates/sso/login.html` | `docker compose restart nautobot` |
 | Web TLS certificate | `./setup.sh --cert CERT KEY` (no rebuild) |
 | `.env` | `docker compose up -d` (recreates containers with new env) |
-| `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` | `docker compose build && docker compose up -d` |
+| `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` / `NAUTOBOT_APPS` | `docker compose build && docker compose up -d` |
 
 ### Integrating with the API
 
@@ -336,7 +362,7 @@ What the scripts check and guarantee:
 
 ### Reset
 
-`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
+`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version, add-ons and optional apps). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
 
 - its label names another project (`setup.sh` labels the volumes it creates);
 - a container that uses it belongs to another checkout folder that still exists (Compose records each container's folder); or
@@ -399,6 +425,7 @@ To get the new, safer settings, run `./setup.sh --build --start --wait`. No othe
 What `setup.sh` changes on an existing install:
 
 - **Valkey password.** `NAUTOBOT_REDIS_PASSWORD` is generated if empty (bundled Valkey only). Apply it with a full `docker compose up -d`: `up -d <service>` restarts Valkey with the password while the other containers keep the old, empty one.
+- **Design Builder is an optional app.** An install that has it keeps it: `setup.sh` adds `NAUTOBOT_APPS=design-builder` to `.env`. To drop it, see [Optional Apps](#optional-apps).
 - **GitLab is pinned.** Without `GITLAB_VERSION`, Compose runs `gitlab/gitlab-ce:latest` as before. `setup.sh` pins the version you run now, so a pull never moves your GitLab data; raise it one step at a time along GitLab's upgrade path. If it can't read the version it warns and leaves `latest`.
 - **`/metrics` needs authentication** (`NAUTOBOT_METRICS_AUTHENTICATED=True`). Give Prometheus an API token (`Authorization: Token <key>`), or set it to `False`.
 - **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
@@ -585,9 +612,30 @@ Rotation is step 1 alone: the provider re-reads the file on every access, so the
 - `backup.sh` deliberately does **not** back up `./secrets/` — keep the source of truth in a password manager or vault and treat the files as a repopulatable cache. `reset.sh` leaves them untouched (host files, like `./jobs`). Exception: `./secrets/nodes/` is *not* repopulatable — see the [Answer Service](#answer-service-optional) backup notes.
 - Everything in `secrets/` except its README is gitignored.
 
-### If you outgrow files: external secret stores
+### AWS secrets
 
-Central stores (AWS Secrets Manager/Parameter Store, HashiCorp Vault, Azure Key Vault, 1Password) plug in via the [`nautobot-secrets-providers`](https://github.com/nautobot/nautobot-app-secrets-providers) App: add e.g. `nautobot-secrets-providers[aws]` to `requirements-{major}.x.txt`, append it to `PLUGINS` in `nautobot_config.py`, rebuild, and supply provider credentials (instance role or env vars). Because jobs reference **Secrets Groups**, not providers, migrating is just repointing the Secret records — no job or group changes. Deliberately deferred here: it adds a Python dependency, an image rebuild, credentials-for-the-credential-store, and a cloud dependency in the upgrade path, none of which the lab tier needs.
+To keep values in AWS Secrets Manager or Systems Manager Parameter Store, add the [`nautobot-secrets-providers`](https://docs.nautobot.com/projects/secrets-providers/en/latest/) App: `./setup.sh --with-apps=secrets-aws --build --start --wait`. Jobs refer to **Secrets Groups**, not providers, so moving a secret there means editing its Secret record; no job or group changes.
+
+1. **Store the value as JSON.** Both providers read one key of a JSON object, e.g. `{"username": "netops", "password": "..."}`. A plain-text value fails.
+2. **Let Nautobot sign in to AWS**, either way:
+   - **EC2 instance role (recommended, nothing stored here).** Containers are one network hop further away, so [allow two](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-existing-instances.html): `aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2 --http-endpoint enabled`. Every container on that host can then use the role.
+   - **Access key.** Add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to `.env`, then `docker compose up -d`. They sit there in plaintext, like the other values in `.env`.
+3. **Allow only what it needs.** This example covers secrets named `nautobot/...` and parameters named `/nautobot/...`; use your own account and region:
+
+   ```json
+   {"Version": "2012-10-17", "Statement": [
+     {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:us-east-1:111122223333:secret:nautobot/*"},
+     {"Effect": "Allow", "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:us-east-1:111122223333:parameter/nautobot/*"}]}
+   ```
+
+   Add `kms:Decrypt` on the key if you encrypt with your own KMS key.
+4. **In Nautobot**, under **Secrets > Add**, pick **AWS Secrets Manager** or **AWS Systems Manager Parameter Store**, then give the name, region and key. Verify with **Check Secret**.
+
+### Other external secret stores
+
+The same App supports HashiCorp Vault, Azure Key Vault and 1Password: add e.g. `nautobot-secrets-providers[hashicorp]` to `requirements-{major}.x.txt`, configure it in `nautobot_config.py`, rebuild, and supply its credentials. It turns on by itself once installed.
 
 ## Web TLS Certificate
 

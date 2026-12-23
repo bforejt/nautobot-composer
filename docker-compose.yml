@@ -13,6 +13,9 @@ x-nautobot-build: &nautobot-build
     # without first running setup.sh to generate .env).
     args:
       NAUTOBOT_VERSION: ${NAUTOBOT_VERSION:?NAUTOBOT_VERSION is not set. Run ./setup.sh first to generate .env.}
+      # Optional apps (./setup.sh --with-apps).  Unset = an .env from before
+      # that switch, whose image had Design Builder; empty = none.
+      NAUTOBOT_APPS: ${NAUTOBOT_APPS-design-builder}
 
 x-nautobot-env: &nautobot-env
   env_file:

@@ -40,11 +40,28 @@ RUN set -e; \
 # The requirements.txt file lists pip packages (one per line) to install
 # into the Nautobot container image.  The constraints file above ensures
 # pip cannot silently upgrade nautobot core.
+# NAUTOBOT_APPS (from .env) names the optional apps to add: each is a
+# "#@<name> <pip requirement>" line in that file.
+ARG NAUTOBOT_APPS=""
 COPY requirements.txt /tmp/requirements.txt
-RUN if grep -qvE '^\s*(#|$)' /tmp/requirements.txt; then \
-        pip install --no-cache-dir -c /tmp/constraints.txt -r /tmp/requirements.txt; \
-    fi && \
-    rm /tmp/requirements.txt /tmp/constraints.txt
+RUN set -ef; \
+    : > /tmp/optional.txt; \
+    for app in $(echo "$NAUTOBOT_APPS" | tr ',' ' '); do \
+        case "$app" in \
+            *[!a-z0-9-]*) line="" ;; \
+            *) line="$(sed -n "s/^#@${app} //p" /tmp/requirements.txt)" ;; \
+        esac; \
+        if [ -z "$line" ]; then \
+            echo "ERROR: NAUTOBOT_APPS (.env) names '${app}', which is not an optional app for this Nautobot version." >&2; \
+            echo "  Known: $(sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' /tmp/requirements.txt | tr '\n' ' ')" >&2; \
+            exit 1; \
+        fi; \
+        echo "$line" >> /tmp/optional.txt; \
+    done; \
+    if grep -qvE '^\s*(#|$)' /tmp/requirements.txt /tmp/optional.txt; then \
+        pip install --no-cache-dir -c /tmp/constraints.txt -r /tmp/requirements.txt -r /tmp/optional.txt; \
+    fi; \
+    rm /tmp/requirements.txt /tmp/optional.txt /tmp/constraints.txt
 
 # Copy the Nautobot configuration file into the image as a fallback.
 # docker-compose.yml bind-mounts the project copy over this path at runtime
