@@ -3,13 +3,30 @@
 Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nautobot.com/projects/core/en/stable/), the open-source Network Source of Truth and Automation Platform. Supports Nautobot 3.0 through 3.3 and 2.4 via the `setup.sh -v` flag (default: 3.3).
 
 > [!IMPORTANT]
-> **`main` has changed significantly since version 1.0.** We tried to keep it backwards compatible with existing installs, but that is **not guaranteed**.
+> **`main` has changed a lot since version 1.0. Decide before you pull it:**
 >
-> - **To keep using the same code, switch to 1.0** (tag `v1.0.0`) instead of pulling `main`: `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
-> - **`main` always has the latest state.** Before pulling it, take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab environment first. See [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
-> - If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+> - **To keep things as they are, use 1.0** (tag `v1.0.0`): `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
+> - **To move to `main`, read the changes below first.** We tried to keep it compatible with existing installs, but that is **not guaranteed**. Take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab first. The full list and the steps are in [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
 >
-> Even with those precautions, this software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
+> If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
+>
+> **New since 1.0**
+>
+> - [Entra ID sign-in](#entra-id-sso-optional) (OIDC or SAML) with group sync. Needs Nautobot 2.4.49+ or 3.3.1+.
+> - [`setup.sh --upgrade`](#upgrade-nautobot-patch-release) for patch releases, with a backup and rollback steps, and [`setup.sh --cert`](#web-tls-certificate) to install your own web certificate.
+> - Firmware jobs: [upload from the browser by link](#upload-by-link), and [report on or remove files](#report-and-remove-files).
+> - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets).
+>
+> **Works differently from 1.0**
+>
+> - **After the pull:** the first `docker compose up -d` recreates the Nautobot, database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data is kept). Login cookies are HTTPS-only.
+> - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, the firmware admin UI listens on localhost only, and GitLab is pinned to the version you run.
+> - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
+> - **TACACS+:** devices without a tag in Nautobot are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login.
+> - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
+> - **`reset.sh`** refuses to touch volumes that belong to another checkout.
+>
+> This software is provided **as is, with no warranty of any kind** (see [LICENSE](LICENSE)).
 
 ## Stack Components
 
@@ -22,7 +39,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
 | **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (`setup.sh` pins `19.7.0-ce.0` on a new GitLab, the running version on an existing one) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
-| **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
+| **nginx** | Custom (based on `nginx:1.30-alpine`) | Network-restricted device-download endpoint for firmware, and signed-link uploads (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
 | **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/tacplus-ng/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
 
@@ -106,7 +123,8 @@ nautobot-composer/
 ├── docker-compose.yml        # Service definitions (5 core services; opt-in gitlab/firmware/answer-service/tacacs profiles)
 ├── docker-compose.override.prod.yml.example  # Production overlay (Caddy TLS + resource limits)
 ├── firmware/                 # Firmware server config (profile: firmware)
-│   ├── nginx/                #   Dockerfile, server template, first-run cert/allow-list scripts
+│   ├── nginx/                #   Dockerfile, server template, startup scripts, upload page
+│   ├── jobs/                 #   Upload Link, Report and Remove Files Jobs (bind-mounted into the Jobs directory)
 │   └── certs/                #   TLS material (generated/real; gitignored)
 ├── tacacs/                   # TACACS+ server config (profile: tacacs)
 │   ├── Dockerfile            #   tac_plus-ng built from a pinned commit + AD/MAVIS backend
@@ -140,7 +158,7 @@ nautobot-composer/
 
 ## Included Apps
 
-The project includes version-specific requirements files (`requirements-2.x.txt`, `requirements-3.x.txt`) with compatible App pins for each Nautobot major version. `setup.sh` copies the correct file to `requirements.txt` based on the `-v` flag.
+The project includes version-specific requirements files (`requirements-2.x.txt`, `requirements-3.x.txt`) with compatible App pins for each Nautobot major version. `setup.sh` links `requirements.txt` to the correct file based on the `-v` flag.
 
 The default (3.x) image ships with these Nautobot Apps:
 
@@ -153,11 +171,36 @@ The default (3.x) image ships with these Nautobot Apps:
 | BGP Models | `nautobot-bgp-models` | BGP peering and routing model extensions |
 | Firewall Models | `nautobot-firewall-models` | Firewall policy and rule modeling |
 | Circuit Maintenance | `nautobot-circuit-maintenance` | Circuit maintenance notification parsing |
-| Design Builder | `nautobot-design-builder` | Network design automation |
 
 Additional apps (e.g., ChatOps) are available as commented entries in `requirements.txt`.
 
+### Optional Apps
+
+| Name | Package | Purpose |
+|------|---------|---------|
+| `secrets-aws` | `nautobot-secrets-providers[aws]` | Read Secrets from AWS Secrets Manager and Parameter Store ([AWS secrets](#aws-secrets)) |
+| `design-builder` | `nautobot-design-builder` | Network design automation |
+
+```bash
+./setup.sh --with-apps=secrets-aws --build --start --wait
+```
+
+Give several names separated by commas. The list is kept in `.env` (`NAUTOBOT_APPS`), so later runs and upgrades keep it. Apps are installed when the image is built: without `--build`, the change waits for the next build. That build installs the other apps again too, at the newest release their version ranges allow.
+
+**Removing an app.** `./setup.sh --without-apps=<name> --build --start --wait` takes it out of the image. Its data stays in the database:
+
+- **`design-builder`:** Nautobot starts without it, but can't delete a job result that a design run refers to. To avoid that, drop its tables first, **while it is still installed**. This deletes Design Builder's record of its deployments, not the objects the designs created:
+
+  ```bash
+  docker compose exec nautobot nautobot-server migrate nautobot_design_builder zero
+  ```
+
+  Already removed it? Add it back with `--with-apps=design-builder --build --start --wait`, then do the two steps in order. A restored backup from an install that had it behaves the same way.
+- **`secrets-aws`:** Secret records that use an AWS provider stop working. Point them at another provider first. On Nautobot 2.4 it needs Python 3.12 or older.
+
 ## Installing Nautobot Apps
+
+For the apps under [Optional Apps](#optional-apps), use `--with-apps`. Add any other app by hand:
 
 1. Add the pip package name to `requirements.txt`:
    ```
@@ -186,6 +229,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
 | `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
+| `NAUTOBOT_APPS` | [Optional apps](#optional-apps) in the image, e.g. `secrets-aws`. Set with `setup.sh --with-apps=` / `--without-apps=` |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
 | `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
@@ -264,7 +308,7 @@ The file is also `COPY`ed into the image by the Dockerfile as a fallback, so rem
 | `templates/sso/login.html` | `docker compose restart nautobot` |
 | Web TLS certificate | `./setup.sh --cert CERT KEY` (no rebuild) |
 | `.env` | `docker compose up -d` (recreates containers with new env) |
-| `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` | `docker compose build && docker compose up -d` |
+| `requirements.txt` / `Dockerfile` / `NAUTOBOT_VERSION` / `NAUTOBOT_APPS` | `docker compose build && docker compose up -d` |
 
 ### Integrating with the API
 
@@ -335,7 +379,7 @@ What the scripts check and guarantee:
 
 ### Reset
 
-`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version and add-ons). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
+`./reset.sh` deletes the stack's containers, volumes, images and `.env` (it prompts first; `--dry-run` previews, `--keep-<add-on>` and `--keep-env` spare parts, `--rebuild` runs `setup.sh` again afterwards with the same version, add-ons and optional apps). Host files — `./secrets`, `./certs`, `./jobs`, `./backups` — are never touched. It finds the stack the way Compose does: `COMPOSE_PROJECT_NAME` from the shell, then `.env`, then the directory name, and it includes `docker-compose.override.yml` when present (with the Caddy overlay, that also removes Caddy's certificate volumes, so the next start requests new certificates — mind Let's Encrypt's rate limits). It never deletes another checkout's data. The core volumes (`nautobot_postgres_data`, ...) and GitLab's have fixed names that every checkout on the host shares, so before stopping anything `reset.sh` checks each volume. A volume is another checkout's if:
 
 - its label names another project (`setup.sh` labels the volumes it creates);
 - a container that uses it belongs to another checkout folder that still exists (Compose records each container's folder); or
@@ -391,22 +435,26 @@ Logs are rotated automatically at 10 MB × 5 files per service (see `x-default-l
 
 ### Updating this repository on an existing install
 
-Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the web, database, Valkey and worker containers once (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
+Pulling a newer version and running `docker compose up -d` (or rebooting, with the systemd unit) does not move GitLab to a new version, close the firmware admin UI or lock `/metrics`: an `.env` from before those settings existed keeps the old behaviour. The first `up -d` after the pull recreates the Nautobot (web, worker and beat), database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data volumes are kept). The changes listed under "Also new" below apply either way.
 
 To get the new, safer settings, run `./setup.sh --build --start --wait`. No other flags are needed: the choices earlier runs made (version, add-ons, SSO and so on) are stored in `.env` and read from there. Or run a plain `./setup.sh` to review `.env` first, then a full `docker compose up -d`. Before changing `.env`, `setup.sh` saves a copy as `.env.bak.<date>-<time>`; it removes the copy when the run finishes without changing anything, and keeps it after a run that changed `.env` or stopped part way. At the end it lists what changed for this install, with any warnings.
 
 What `setup.sh` changes on an existing install:
 
 - **Valkey password.** `NAUTOBOT_REDIS_PASSWORD` is generated if empty (bundled Valkey only). Apply it with a full `docker compose up -d`: `up -d <service>` restarts Valkey with the password while the other containers keep the old, empty one.
+- **Design Builder is an optional app.** An install that has it keeps it: `setup.sh` adds `NAUTOBOT_APPS=design-builder` to `.env`. To drop it, see [Optional Apps](#optional-apps).
 - **GitLab is pinned.** Without `GITLAB_VERSION`, Compose runs `gitlab/gitlab-ce:latest` as before. `setup.sh` pins the version you run now, so a pull never moves your GitLab data; raise it one step at a time along GitLab's upgrade path. If it can't read the version it warns and leaves `latest`.
 - **`/metrics` needs authentication** (`NAUTOBOT_METRICS_AUTHENTICATED=True`). Give Prometheus an API token (`Authorization: Token <key>`), or set it to `False`.
 - **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
+- **Firmware uploads by link** (only with the firmware profile on). `FIRMWARE_UPLOAD_TOKEN` is generated, which adds the **Firmware: Upload Link** job to Nautobot. It needs a rebuilt `firmware-download` image (`./setup.sh --build --start`); until then the links return `404` and device downloads work as before. See [Upload by link](#upload-by-link).
 
 Also new in this version, whether or not you re-run `setup.sh`:
 
+- **Firmware: Report and Firmware: Remove Files** are two new jobs, there when the firmware profile is in `.env` (see [Report and remove files](#report-and-remove-files)). They work on the firmware volume, so `docker compose up -d` recreates the web and worker containers with it. If upload links already work here, nothing needs a rebuild. With `FIRMWARE_UPLOAD_TOKEN=off` or an older `firmware-download` image, rebuild that image (`./setup.sh --build --start`), or Remove Files can't delete. Installs without the firmware server get the volume too (`<project>_nautobot_firmware`), empty and unused.
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
-- **TACACS+ after a rebuild:** `ldap://` URLs always use StartTLS, so the domain controller needs TLS (`setup.sh` warns). The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
+- **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
+- **Valkey evicts only cached data** when it reaches `REDIS_MAXMEMORY` (`volatile-lru`, was `allkeys-lru`), never queued jobs.
 - **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
 - **REST API pages.** `NAUTOBOT_MAX_PAGE_SIZE=0` (no limit) stays as written in `.env`; without the line, Nautobot's default of 1000 applies.
 - **Helper images** are now `alpine:3.24`, used by the scripts (`HELPER_IMAGE` overrides it) and by the answer service's preflight container. On a host without registry access, load `alpine:3.24` first.
@@ -502,7 +550,7 @@ Fresh installations via `./setup.sh` on a new host are unaffected — they just 
 | `gitlab_config` | `/etc/gitlab` | GitLab configuration (opt-in) |
 | `gitlab_logs` | `/var/log/gitlab` | GitLab logs (opt-in) |
 | `gitlab_data` | `/var/opt/gitlab` | GitLab repositories and data (opt-in) |
-| `nautobot_firmware` | `/srv` | Firmware images — shared by the Filebrowser UI (read-write) and the nginx download endpoint (read-only). Opt-in |
+| `nautobot_firmware` | `/srv`, and `/firmware` in the web (read-only) and worker containers | Firmware images — shared by the Filebrowser UI, the nginx endpoint (downloads, and uploads by signed link) and the firmware jobs. Created on every install; empty without the firmware server |
 | `nautobot_firmware_db` | `/database` | Filebrowser's user/settings database, kept off the shared volume so it is never served. Opt-in |
 | `nautobot_tacacs` | `/var/lib/tac_plus-ng` | TACACS+ rendered last-good config + accounting logs. Opt-in |
 
@@ -549,6 +597,8 @@ docker compose restart nautobot celery_worker celery_beat
 
 Then, in the Nautobot UI, go to **Jobs → Jobs**, click **Refresh** if needed, and enable the job. See [`jobs/README.md`](jobs/README.md) for a minimal example.
 
+`jobs/composer_firmware/` is an empty directory Docker creates as the mount point for the composer's own firmware job (`firmware/jobs/`). Leave it there; git does not track it.
+
 ## Secrets Management
 
 Operational secrets — device credentials for jobs, Git tokens for repo sync, API keys — flow through [Nautobot's core Secrets framework](https://docs.nautobot.com/projects/core/en/stable/user-guide/platform-functionality/secret/): a **Secret** record names a *provider* + *parameters* (never the value), Secrets are grouped into **Secrets Groups**, and consumers (the *nautobot-upgrades* IOS-XE job, Golden Config, device onboarding) resolve values through the group at use time. The question is which provider backs the records. This stack supports two of Nautobot's built-in providers out of the box:
@@ -580,9 +630,30 @@ Rotation is step 1 alone: the provider re-reads the file on every access, so the
 - `backup.sh` deliberately does **not** back up `./secrets/` — keep the source of truth in a password manager or vault and treat the files as a repopulatable cache. `reset.sh` leaves them untouched (host files, like `./jobs`). Exception: `./secrets/nodes/` is *not* repopulatable — see the [Answer Service](#answer-service-optional) backup notes.
 - Everything in `secrets/` except its README is gitignored.
 
-### If you outgrow files: external secret stores
+### AWS secrets
 
-Central stores (AWS Secrets Manager/Parameter Store, HashiCorp Vault, Azure Key Vault, 1Password) plug in via the [`nautobot-secrets-providers`](https://github.com/nautobot/nautobot-app-secrets-providers) App: add e.g. `nautobot-secrets-providers[aws]` to `requirements-{major}.x.txt`, append it to `PLUGINS` in `nautobot_config.py`, rebuild, and supply provider credentials (instance role or env vars). Because jobs reference **Secrets Groups**, not providers, migrating is just repointing the Secret records — no job or group changes. Deliberately deferred here: it adds a Python dependency, an image rebuild, credentials-for-the-credential-store, and a cloud dependency in the upgrade path, none of which the lab tier needs.
+To keep values in AWS Secrets Manager or Systems Manager Parameter Store, add the [`nautobot-secrets-providers`](https://docs.nautobot.com/projects/secrets-providers/en/latest/) App: `./setup.sh --with-apps=secrets-aws --build --start --wait`. Jobs refer to **Secrets Groups**, not providers, so moving a secret there means editing its Secret record; no job or group changes.
+
+1. **Store the value as JSON.** Both providers read one key of a JSON object, e.g. `{"username": "netops", "password": "..."}`. A plain-text value fails.
+2. **Let Nautobot sign in to AWS**, either way:
+   - **EC2 instance role (recommended, nothing stored here).** Containers are one network hop further away, so [allow two](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-existing-instances.html): `aws ec2 modify-instance-metadata-options --instance-id <id> --http-put-response-hop-limit 2 --http-endpoint enabled`. Every container on that host can then use the role.
+   - **Access key.** Add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to `.env`, then `docker compose up -d`. They sit there in plaintext, like the other values in `.env`.
+3. **Allow only what it needs.** This example covers secrets named `nautobot/...` and parameters named `/nautobot/...`; use your own account and region:
+
+   ```json
+   {"Version": "2012-10-17", "Statement": [
+     {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:us-east-1:111122223333:secret:nautobot/*"},
+     {"Effect": "Allow", "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:us-east-1:111122223333:parameter/nautobot/*"}]}
+   ```
+
+   Add `kms:Decrypt` on the key if you encrypt with your own KMS key.
+4. **In Nautobot**, under **Secrets > Add**, pick **AWS Secrets Manager** or **AWS Systems Manager Parameter Store**, then give the name, region and key. Verify with **Check Secret**.
+
+### Other external secret stores
+
+The same App supports HashiCorp Vault, Azure Key Vault and 1Password: add e.g. `nautobot-secrets-providers[hashicorp]` to `requirements-{major}.x.txt`, configure it in `nautobot_config.py`, rebuild, and supply its credentials. It turns on by itself once installed.
 
 ## Web TLS Certificate
 
@@ -676,9 +747,9 @@ It is two small services sharing **one persistent volume**, gated behind the `fi
 | Service | Container | Role | Auth |
 |---------|-----------|------|------|
 | `firmware-filebrowser` | `nautobot-firmware-filebrowser` | [Filebrowser](https://filebrowser.org/) web UI — upload, download, rename, move, delete, make folders | **Authenticated** (admin user from `.env`) |
-| `firmware-download` | `nautobot-firmware-download` | Read-only nginx that serves the *same* files to devices at stable URLs | **Unauthenticated**, restricted by network/ACL |
+| `firmware-download` | `nautobot-firmware-download` | nginx that serves the *same* files to devices at stable URLs (`/images/`, read-only), and takes [uploads by link](#upload-by-link) (`/upload/`) | Downloads: **unauthenticated**, restricted by network/ACL. Uploads: signed link |
 
-A file you upload in the UI is **immediately** downloadable by a device — both services mount the same `nautobot_firmware` volume (the UI read-write, nginx read-only). The download endpoint has directory listing **off**, serves everything as `application/octet-stream`, supports `HEAD` with a correct `Content-Length`, and streams large (~2 GB) images. Cisco's canonical filenames are preserved, so the URL matches the filename.
+A file you upload in the UI is **immediately** downloadable by a device — both services mount the same `nautobot_firmware` volume. The download endpoint has directory listing **off**, serves everything as `application/octet-stream`, supports `HEAD` with a correct `Content-Length`, and streams large (~2 GB) images. Cisco's canonical filenames are preserved, so the URL matches the filename.
 
 ### Start it
 
@@ -703,7 +774,7 @@ docker compose --profile firmware up -d
 
 The two services join the same Compose network as Nautobot, so the Celery worker can reach the download endpoint when it validates registered images (see [Register in Nautobot](#register-an-image-in-nautobot)).
 
-> **`reset.sh` interaction:** a reset destroys the opt-in add-ons too — by default `./reset.sh` stops the firmware containers, removes the `nautobot_firmware*` volumes (**your uploaded images are deleted**), and removes the built `firmware-download` image, exactly as it does for the core stack and GitLab. To reset everything *except* the firmware server, pass `--keep-firmware` (its containers keep running through the reset); see also `--keep-gitlab`, `--keep-answer-service`, and `--keep-env`, and use `--dry-run` to preview. One caveat: `--keep-firmware` without `--keep-env` preserves the Filebrowser database while `setup.sh` regenerates `.env` with a *new* admin password — the old password remains the valid one. To remove just the firmware services yourself while leaving the rest of the stack running, use `docker compose --profile firmware rm -sf firmware-filebrowser firmware-download`; to also wipe the stored firmware, add `docker volume rm <project>_nautobot_firmware <project>_nautobot_firmware_db` (the project prefix defaults to the directory name, e.g. `nautobot-composer`).
+> **`reset.sh` interaction:** a reset destroys the opt-in add-ons too — by default `./reset.sh` stops the firmware containers, removes the `nautobot_firmware*` volumes (**your uploaded images are deleted**), and removes the built `firmware-download` image, exactly as it does for the core stack and GitLab. To reset everything *except* the firmware server, pass `--keep-firmware` (its containers keep running through the reset); see also `--keep-gitlab`, `--keep-answer-service`, and `--keep-env`, and use `--dry-run` to preview. One caveat: `--keep-firmware` without `--keep-env` preserves the Filebrowser database while `setup.sh` regenerates `.env` with a *new* admin password — the old password remains the valid one. To remove just the firmware services yourself while leaving the rest of the stack running, use `docker compose --profile firmware rm -sf firmware-filebrowser firmware-download`; to also wipe the stored firmware, remove the two containers that mount it first (`docker compose rm -sf nautobot celery_worker`), then `docker volume rm <project>_nautobot_firmware <project>_nautobot_firmware_db` (the project prefix defaults to the directory name, e.g. `nautobot-composer`) and `docker compose up -d`.
 
 ### Log in and upload
 
@@ -715,6 +786,48 @@ The two services join the same Compose network as Nautobot, so the Celery worker
 3. Upload your `.bin` (drag-and-drop or the upload button). Keep the canonical Cisco name, e.g. `cat9k_iosxe.17.09.04.SPA.bin`.
 
 Files are stored in the `nautobot_firmware` Docker volume and persist across restarts.
+
+### Upload by link
+
+A Nautobot Job can make a link for uploading one file from your browser, with no SSH tunnel and no Filebrowser login. It is part of this repo: *nautobot-upgrades* is not needed, and you can use the file for a manual upgrade.
+
+1. Once: run `./setup.sh --with-firmware --build --start` (it generates `FIRMWARE_UPLOAD_TOKEN`), then enable **Firmware: Upload Link** under **Jobs → Jobs**.
+2. Run the job with the exact file name, e.g. `cat9k_iosxe.17.09.04.SPA.bin`. Names can have letters, digits, dot, dash and underscore; no folders.
+3. Open the link in the job log, choose the file and upload it. The page then shows the file's size and its download URL.
+
+What to know:
+
+- **Who can use a link:** anyone who has it and can reach the HTTPS port, including anyone who can view the job result or the `nautobot-celery-worker` container log. It is not tied to a user, and `FIRMWARE_ALLOWED_CIDRS` does not apply to it. Allow only people you trust to run the job.
+- **What a link can do:** create that one file. It can't replace, delete or list anything. The upload must start within 10 minutes; one that has started may take longer.
+- **Existing names are refused** (`409`). To replace a file, delete it with [Remove Files](#report-and-remove-files) first. One gap: if two uploads of the same new name run at the same time, the one that finishes last wins.
+- **Filebrowser** can rename and delete files uploaded by link. The `.incoming` folder it shows holds uploads in progress; leave it alone (if it gets deleted, uploads fail with `500` until `docker restart nautobot-firmware-download`).
+- **Limit:** 8 GB per file. There is no checksum check: compare the file with the vendor's checksum, for example with `verify /md5` on the device.
+- **Certificate:** with the default self-signed certificate the browser shows a warning first. Someone who can intercept that connection could change the upload, so install a certificate your browsers trust (see [TLS](#tls)) outside a lab.
+- **Address:** the link uses the host and port of `FIRMWARE_BASE_URL_HTTPS`. If browsers need another name, set `FIRMWARE_UPLOAD_URL`. If `FIRMWARE_BIND_ADDRESS` is a device-only interface, browsers can't reach the page.
+- **Replace the token:** empty `FIRMWARE_UPLOAD_TOKEN` in `.env`, run `./setup.sh`, then `docker compose up -d`. Links already given out stop working.
+- **Turn it off:** `setup.sh` generates the token again while the firmware profile is on, so to keep uploads off set `FIRMWARE_UPLOAD_TOKEN=off` and run `docker compose up -d`. The job goes away too. If you turn off the firmware server with `--without-firmware`, empty the token as well, or the job stays without a server behind it.
+
+If the page or the job is missing, `docker logs nautobot-firmware-download` says whether uploads are on, and why not.
+
+### Report and remove files
+
+Two more Nautobot Jobs look after the stored files. They are there whenever `firmware` is in `COMPOSE_PROFILES` in `.env`, also with `FIRMWARE_UPLOAD_TOKEN=off`. Enable them once under **Jobs → Jobs**.
+
+- **Firmware: Report** changes nothing. It logs every file with its size, date, URL and whether a Software Image File in Nautobot points at it. Warnings are for a wrong size, a record whose file is missing and, with **Check checksums** ticked, a wrong checksum. The result shows the free disk space.
+- **Firmware: Remove Files** lists the files you may delete, with a box for each. Tick files and run it to see what would go; tick **Delete the selected files** as well to delete them. There is no undo. If one ticked file can't be deleted any more, none is.
+
+What to know:
+
+- **"Not in Nautobot" does not mean unused.** Files for manual upgrades are never registered. The jobs don't guess; you decide.
+- **Never listed for deletion:**
+  - files that a Software Image File points at, by name or URL, whatever server the URL names. Change or delete the record first; the job never changes records.
+  - files that neither an upload link nor Filebrowser put there, such as the answer service's ISOs or files copied in as root. The answer service's own files are not handled here.
+  - files in folders, hidden files, links, and names with control characters or broken encoding.
+- **Uploads still running in Filebrowser** are listed like finished files. Uploads by link are not. A download that is running when its file is deleted still finishes.
+- **Who can run them:** anyone allowed to run the job can delete any listed file, and anyone allowed to view it can get the list through the REST API. You can require approval for the job in Nautobot. A run that waits for approval or a schedule goes by file name, so it also deletes a newer file with that name.
+- **Any Job on the worker can now change firmware files,** not only these two, because the worker has the volume mounted. Only sync Job repositories you trust, and put a checksum on your Software Image Files.
+- **"The worker may not write to the firmware volume"**: rebuild and restart the download service with `docker compose up -d --build --force-recreate firmware-download`. It gives the worker access when it starts.
+- **Still only in Filebrowser:** renaming, folders and the files in them, files over 8 GB, and several uploads at once.
 
 ### Device download URL
 
@@ -755,6 +868,8 @@ All tunables live in `.env` (documented in `env.example`). Defaults are chosen t
 | `FIRMWARE_ADMIN_PASSWORD` | *(generated)* | Filebrowser admin password. Generated by `setup.sh`; never hard-coded in compose. |
 | `FIRMWARE_BASE_URL` | *(derived, HTTP)* | Device-facing **default** base URL for firmware downloads, e.g. `http://192.0.2.10/images/` (the port is omitted when `FIRMWARE_HTTP_PORT` is 80). Plain HTTP because device TLS clients reject the self-signed cert. Not used by the firmware containers — `.env` is the `env_file` for every Nautobot container, so it reaches the **Celery worker**, where the *nautobot-upgrades* "Register IOS-XE Image" job builds `download_url` as `<base>/<filename>`. `setup.sh` derives it from the host's **primary IP** (routing table — never DNS or `hostname`, since lab devices dial back by IP); pin it explicitly with `./setup.sh --firmware-url <url>`. Empty ⇒ the job requires a per-run URL instead of guessing. |
 | `FIRMWARE_BASE_URL_HTTPS` | *(derived)* | HTTPS variant of the base URL, e.g. `https://192.0.2.10:9443/images/`. Stored per image only when the Register job's **use HTTPS URL** option is selected — sensible once a CA-issued cert the devices trust is installed. |
+| `FIRMWARE_UPLOAD_TOKEN` | *(generated)* | Signs [upload links](#upload-by-link): 32 to 128 letters and digits. `setup.sh` generates it when the firmware profile is on. Anything else means no upload endpoint and no job. |
+| `FIRMWARE_UPLOAD_URL` | *(unset)* | Address of the upload page, if browsers reach this host by another name than devices do, e.g. `https://firmware.example.com:9443/upload/`. |
 | `FIRMWARE_INTERNAL_URL` | *(unset)* | Optional override for the URL the worker uses to *validate* images. The job's built-in default, `http://firmware-download/images/`, resolves on the Compose network — normally leave unset. |
 
 After changing any of these, re-create the affected service:
@@ -763,7 +878,7 @@ After changing any of these, re-create the affected service:
 docker compose --profile firmware up -d firmware-download firmware-filebrowser
 ```
 
-`FIRMWARE_BASE_URL` and `FIRMWARE_BASE_URL_HTTPS` are the exception — they are consumed by the **Celery worker**, not the firmware services, so after changing them refresh the core stack instead (`docker compose up -d` re-creates containers whose environment changed).
+`FIRMWARE_BASE_URL`, `FIRMWARE_BASE_URL_HTTPS` and the two `FIRMWARE_UPLOAD_*` variables are the exception — the Nautobot containers read them, so after changing them run a full `docker compose up -d` instead (it re-creates containers whose environment changed).
 
 ### Restricting source networks
 
@@ -795,10 +910,10 @@ IOS-XE `copy https:` **validates the server certificate against the device's tru
 
 ### Register an image in Nautobot
 
-This server only hosts the file; you still tell Nautobot about it. The URL you serve **is** the value Nautobot hands to the device. Two ways:
+This server only hosts the file. Registering it is optional: a manual upgrade can use the download URL directly. To let Nautobot track the image or hand its URL to a device, tell Nautobot about it in one of two ways:
 
 - **Manually:** in Nautobot, create/edit a **Device Software Image File** (`dcim.SoftwareImageFile`) and set **`download_url`** to the file's URL, e.g. `http://192.0.2.10/images/cat9k_iosxe.17.09.04.SPA.bin` (plus its checksum and size). Use the `https://<host>:9443/images/...` form only once devices trust the server certificate (see [TLS](#tls)).
-- **Via the job:** run the **"Register IOS-XE Image"** job (from the companion *nautobot-upgrades* repo) with just the uploaded **filename** — the job builds the URL as `<FIRMWARE_BASE_URL>/<filename>` from the worker's environment.
+- **Via the job (only if you use *nautobot-upgrades*):** run the **"Register IOS-XE Image"** job (from the companion *nautobot-upgrades* repo) with just the uploaded **filename** — the job builds the URL as `<FIRMWARE_BASE_URL>/<filename>` from the worker's environment.
 
 **How the job finds the base URL:** `.env` is the `env_file` for every Nautobot container, so the `FIRMWARE_BASE_URL` value that `setup.sh` writes there (host primary IP + `FIRMWARE_HTTP_PORT`, e.g. `http://192.0.2.10/images/`) lands in the Celery worker's environment, where the job reads it. Selecting the job's **use HTTPS URL** option makes it read `FIRMWARE_BASE_URL_HTTPS` instead (host + `FIRMWARE_HTTPS_PORT`) — use that once devices trust the server certificate. The job's per-run *Firmware base URL* field can normally stay blank; fill it (or the full *Download URL override*) only to deviate for a single run. If either variable changes, run `docker compose up -d` so the worker container picks up the new value.
 

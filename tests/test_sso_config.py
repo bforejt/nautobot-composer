@@ -326,9 +326,9 @@ class LoginPageTest(unittest.TestCase):
         self.assertNotIn(directory, nautobot.core.settings.TEMPLATES[0]["DIRS"])
 
     def test_compose_mounts_the_directory(self):
-        # Once in the shared volume anchor, once in the worker's restated list.
+        # In the shared volume anchor and in the web and worker containers' restated lists.
         compose = (REPO / "docker-compose.yml").read_text()
-        self.assertEqual(compose.count("- ./templates:/opt/nautobot/templates:ro"), 2)
+        self.assertEqual(compose.count("- ./templates:/opt/nautobot/templates:ro"), 3)
 
     def test_sso_pages_get_sso_first_style(self):
         backends = ("social_core.backends.azuread_tenant.AzureADTenantOAuth2", "social_core.backends.saml.SAMLAuth")

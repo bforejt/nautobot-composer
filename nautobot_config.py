@@ -7,6 +7,7 @@ dev / staging / production without modification.
 Reference: https://docs.nautobot.com/projects/core/en/stable/user-guide/administration/configuration/
 """
 
+import importlib.util
 import os
 import re
 
@@ -278,7 +279,6 @@ PLUGINS = [
     "nautobot_circuit_maintenance",
     "nautobot_firewall_models",
     "nautobot_bgp_models",
-    "nautobot_design_builder",
     "nautobot_device_onboarding",
 ]
 
@@ -286,6 +286,12 @@ PLUGINS = [
 # On 2.x it must be enabled as a separate app.
 if nautobot.__version__.startswith("2."):
     PLUGINS.append("nautobot_data_validation_engine")
+
+# Optional apps (./setup.sh --with-apps; README: Optional Apps).  Each one is
+# on when it is installed in the image, so .env and the image cannot disagree,
+# and an image built before an app became optional keeps it.
+OPTIONAL_APPS = ("nautobot_design_builder", "nautobot_secrets_providers")
+PLUGINS += [app for app in OPTIONAL_APPS if app not in PLUGINS and importlib.util.find_spec(app)]
 
 PLUGINS_CONFIG = {
     "nautobot_ssot": {

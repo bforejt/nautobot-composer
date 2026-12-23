@@ -1,5 +1,6 @@
 # ---------------------------------------------------------------------------
 # Firmware device-download server — read-only, unauthenticated, network-restricted
+# (plus /upload/ for browsers, HTTPS only and only with a signed link)
 #
 # Rendered at container start by the official nginx entrypoint
 # (20-envsubst-on-templates.sh).  Only ${FIRMWARE_*} placeholders are
@@ -77,9 +78,17 @@ server {
 
         # Directory listing OFF: requesting a folder returns 403, not an index.
         autoindex off;
+
+        # Files come from people: a browser must not guess a type and render one.
+        add_header X-Content-Type-Options nosniff always;
     }
 
-    # Nothing outside /images/ is part of the device-download contract.
+    # Signed uploads (30-render-upload.sh).  A wildcard, because nginx then
+    # accepts that the file is missing: uploads off, or an image built before
+    # that script existed.
+    include /etc/nginx/firmware/upload*.conf;
+
+    # Nothing else is served.
     location / {
         return 404;
     }

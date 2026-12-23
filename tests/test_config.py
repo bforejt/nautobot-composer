@@ -9,6 +9,7 @@ Run inside the Nautobot image, like tests/test_sso_config.py:
 import importlib.util
 import os
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -104,6 +105,42 @@ class SecurityDefaultsTest(unittest.TestCase):
         config = load_config({"NAUTOBOT_DB_CONN_MAX_AGE": "", "NAPALM_TIMEOUT": " "})
         self.assertEqual(config.DATABASES["default"]["CONN_MAX_AGE"], 300)
         self.assertEqual(config.NAPALM_TIMEOUT, 30)
+
+
+class OptionalAppsTest(unittest.TestCase):
+    """An optional app is on exactly when it is installed in the image."""
+
+    def plugins(self, *installed):
+        real = importlib.util.find_spec
+
+        def find_spec(name, *args):
+            if name in ("nautobot_design_builder", "nautobot_secrets_providers"):
+                return object() if name in installed else None
+            return real(name, *args)
+
+        with mock.patch("importlib.util.find_spec", find_spec):
+            return load_config().PLUGINS
+
+    def test_none_installed(self):
+        plugins = self.plugins()
+        self.assertNotIn("nautobot_design_builder", plugins)
+        self.assertNotIn("nautobot_secrets_providers", plugins)
+        self.assertIn("nautobot_golden_config", plugins)
+
+    def test_added_by_hand_is_not_added_twice(self):
+        # An app someone put in PLUGINS themselves, as the README says for others.
+        source = CONFIG.read_text().replace("PLUGINS = [", 'PLUGINS = ["nautobot_secrets_providers",', 1)
+        with tempfile.NamedTemporaryFile("w", suffix=".py") as edited:
+            edited.write(source)
+            edited.flush()
+            with mock.patch(f"{__name__}.CONFIG", edited.name):
+                self.assertEqual(self.plugins("nautobot_secrets_providers").count("nautobot_secrets_providers"), 1)
+
+    def test_only_what_is_installed(self):
+        both = ["nautobot_design_builder", "nautobot_secrets_providers"]
+        self.assertEqual(self.plugins(*both), self.plugins() + both)
+        for name in both:
+            self.assertEqual(self.plugins(name), self.plugins() + [name])
 
 
 if __name__ == "__main__":

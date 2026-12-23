@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Firmware upload</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 42em; margin: 3em auto; padding: 0 1em; }
+progress { width: 100%; }
+code, #status { overflow-wrap: anywhere; }
+#status { white-space: pre-line; }
+</style>
+<h1>Firmware upload</h1>
+<p id="intro">Open this page from the link in the log of the "Firmware: Upload Link" job in Nautobot.</p>
+<form id="form" hidden>
+  <p><input type="file" id="file" aria-label="Firmware file" required> <button id="go">Upload</button></p>
+  <progress id="bar" value="0" max="1" aria-label="Upload progress"></progress>
+</form>
+<p id="status" role="status"></p>
+<script>
+// The link's details come after the '#', which browsers never send to a
+// server, so they are in no access log.  Shown with textContent only.
+const link = new URLSearchParams(location.hash.slice(1));
+const name = link.get('name') || '', url = link.get('url') || '';
+const el = id => document.getElementById(id);
+const say = text => { el('status').textContent = text; };
+const answers = {
+  403: 'This link is not valid for this file. Run the job again for a new link.',
+  409: 'The server already has a file with this name. It was not changed.',
+  410: 'This link has expired. Run the job again for a new link.',
+  413: 'The file is too large (the limit is 8 GB).',
+  // No answer: the server hung up while the file was still being sent.
+  0: 'The connection was lost. The link may have expired, the name may be taken, or the file may be ' +
+     'larger than 8 GB. Reload this page to try again, or run the job again for a new link.',
+};
+// Same name rule as the Job and nginx.
+if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) && link.get('exp') && link.get('sig')) {
+  el('intro').textContent = 'This link uploads one file: ' + name;
+  el('form').hidden = false;
+}
+addEventListener('hashchange', () => location.reload());
+el('form').onsubmit = event => {
+  event.preventDefault();
+  const file = el('file').files[0];
+  if (file.name !== name) {
+    say('You chose ' + file.name + ', but this link is for ' + name + '. Choose that file, or run the job again with the other name.');
+    return;
+  }
+  const put = new XMLHttpRequest();
+  put.open('PUT', '/upload/' + encodeURIComponent(name));
+  put.setRequestHeader('X-Upload-Exp', link.get('exp'));
+  put.setRequestHeader('X-Upload-Sig', link.get('sig'));
+  put.upload.onprogress = e => { el('bar').value = e.loaded / (e.total || 1); };
+  put.onloadend = () => {
+    el('go').disabled = false;
+    if (put.status !== 201 && put.status !== 204) {
+      say(answers[put.status] || 'The upload failed: HTTP ' + put.status);
+      return;
+    }
+    el('form').hidden = true;
+    say('Uploaded ' + name + ' (' + file.size + ' bytes).\n' + (url ? 'Devices can download it from ' + url + '\n' : '') +
+        'Registering it in Nautobot is optional: create a Software Image File with this URL, or use a job that does.');
+  };
+  el('go').disabled = true;
+  say('Uploading. Keep this page open.');
+  put.send(file);
+};
+</script>
+</html>
