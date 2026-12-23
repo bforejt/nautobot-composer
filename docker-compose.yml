@@ -44,6 +44,11 @@ x-nautobot-volumes: &nautobot-volumes
     # be added to the project and version-controlled alongside the rest
     # of the deployment.  See ./jobs/README.md for details.
     - ./jobs:/opt/nautobot/jobs
+    # The composer's own firmware Job (firmware/jobs; README: Upload by link),
+    # shown inside JOBS_ROOT as the package composer_firmware.  It registers
+    # nothing without FIRMWARE_UPLOAD_TOKEN.  Docker leaves an empty
+    # ./jobs/composer_firmware directory on the host as the mount point.
+    - ./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro
     # Bind-mount ./secrets for Nautobot's built-in "text file" secrets
     # provider: a Secret record pointing at /opt/nautobot/secrets/<name> is
     # read at ACCESS time (job run / UI check), so dropping a new file on
@@ -128,6 +133,7 @@ services:
       - nautobot_media:/opt/nautobot/media
       - nautobot_git:/opt/nautobot/git
       - ./jobs:/opt/nautobot/jobs
+      - ./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro
       - ./secrets:/opt/nautobot/secrets:ro
       - ./secrets/nodes:/opt/nautobot/secrets/nodes
       - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
@@ -318,7 +324,7 @@ services:
   # Opt-in via the "firmware" profile — does NOT start by default.  Enable with:
   #   docker compose --profile firmware up -d
   # Hosts network-device firmware images: this authenticated Filebrowser UI for
-  # engineers, plus the read-only firmware-download endpoint below for devices,
+  # engineers, plus the firmware-download endpoint below for devices,
   # sharing ONE volume (nautobot_firmware).  Nautobot itself is not modified —
   # the device-download URL is what you store in Nautobot's
   # dcim.SoftwareImageFile.download_url (or register via the
@@ -352,7 +358,7 @@ services:
           # database without an admin user.
           rm -f "$$DB.new"
           /bin/filebrowser -d "$$DB.new" config init
-          # World-readable files/dirs (0644/0755) so the read-only nginx
+          # World-readable files/dirs (0644/0755) so the nginx
           # download service (which runs as a different uid) can serve them.
           # Firmware images are public artefacts pulled unauthenticated by
           # devices, so this is intentional, not a leak.
@@ -386,12 +392,14 @@ services:
     restart: unless-stopped
 
   # --------------------------------------------------------------------------
-  # Firmware Server — nginx device-download endpoint (read-only)  [profile: firmware]
+  # Firmware Server — nginx device-download endpoint  [profile: firmware]
   # --------------------------------------------------------------------------
   # Serves the SAME files read-only, unauthenticated but network-restricted, at
   # stable device URLs:  https://<host>:<FIRMWARE_HTTPS_PORT>/images/<filename>
   # (directory listing off, application/octet-stream, GET/HEAD only, HTTP
-  # fallback on FIRMWARE_HTTP_PORT).
+  # fallback on FIRMWARE_HTTP_PORT).  With FIRMWARE_UPLOAD_TOKEN set it also
+  # takes uploads at /upload/, over HTTPS and only with a link signed by the
+  # "Firmware: Upload Link" Job (firmware/nginx/30-render-upload.sh).
   firmware-download:
     <<: *default-logging
     # Small custom image: nginx:1.30-alpine + openssl + the first-run helper
@@ -410,12 +418,15 @@ services:
     environment:
       FIRMWARE_SERVER_NAME: "${FIRMWARE_SERVER_NAME:-localhost}"
       FIRMWARE_ALLOWED_CIDRS: "${FIRMWARE_ALLOWED_CIDRS:-0.0.0.0/0}"
+      # Empty = no upload endpoint.
+      FIRMWARE_UPLOAD_TOKEN: "${FIRMWARE_UPLOAD_TOKEN:-}"
       # Only substitute our own placeholders in the template; leave nginx
       # runtime vars ($host, $uri, ...) untouched.
       NGINX_ENVSUBST_FILTER: "^FIRMWARE_"
     volumes:
-      # The SAME files as the UI, mounted READ-ONLY for device pulls.
-      - nautobot_firmware:/srv:ro
+      # The SAME files as the UI.  Writable for signed uploads only: the
+      # /images/ path devices use stays GET/HEAD in the nginx config.
+      - nautobot_firmware:/srv
       # Server template — bind-mounted so nginx config can be tweaked without a
       # rebuild (rendered by the official entrypoint's envsubst at start).
       - ./firmware/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro

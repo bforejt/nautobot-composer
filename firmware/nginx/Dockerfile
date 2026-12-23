@@ -24,5 +24,10 @@ RUN apk add --no-cache openssl
 # (/docker-entrypoint.sh) in lexical order before nginx starts.
 COPY 10-gen-selfsigned.sh /docker-entrypoint.d/10-gen-selfsigned.sh
 COPY 25-render-allow.sh   /docker-entrypoint.d/25-render-allow.sh
+COPY 30-render-upload.sh  /docker-entrypoint.d/30-render-upload.sh
+# The upload page; world-readable whatever umask the checkout had.
+COPY upload.html          /usr/share/nginx/firmware/upload.html
 RUN chmod +x /docker-entrypoint.d/10-gen-selfsigned.sh \
-             /docker-entrypoint.d/25-render-allow.sh
+             /docker-entrypoint.d/25-render-allow.sh \
+             /docker-entrypoint.d/30-render-upload.sh \
+ && chmod 644 /usr/share/nginx/firmware/upload.html

@@ -22,7 +22,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 | **Valkey 8** | `valkey/valkey:8-alpine` | Caching, Celery broker, and lock backend (BSD-licensed Redis fork) |
 | **GitLab CE** | `gitlab/gitlab-ce:${GITLAB_VERSION}` (`setup.sh` pins `19.7.0-ce.0` on a new GitLab, the running version on an existing one) | Git repository server for config backups (opt-in) |
 | **Filebrowser** | `filebrowser/filebrowser:v2.63.17` | Authenticated web UI to upload/manage firmware images (opt-in — [Firmware Server](#firmware-server-optional)) |
-| **nginx** | Custom (based on `nginx:1.30-alpine`) | Read-only, network-restricted device-download endpoint for firmware (opt-in) |
+| **nginx** | Custom (based on `nginx:1.30-alpine`) | Network-restricted device-download endpoint for firmware, and signed-link uploads (opt-in) |
 | **Answer Service** | `ghcr.io/bforejt/nautobot-proxmox-answer-service:<pin>` (published by the [nautobot-proxmox](https://github.com/bforejt/nautobot-proxmox) repo's tag workflow, pinned by `ANSWER_SERVICE_VERSION`; built locally only for development) | SoT-driven bare-metal Proxmox install engine (opt-in — [Answer Service](#answer-service-optional)) |
 | **tac_plus-ng** | Custom (built from a pinned [event-driven-servers](https://github.com/tacplus-ng/event-driven-servers) commit) | TACACS+ device AAA — AD-backed users, Nautobot-rendered device inventory (opt-in — [TACACS+ Server](#tacacs-server-optional)) |
 
@@ -106,7 +106,8 @@ nautobot-composer/
 ├── docker-compose.yml        # Service definitions (5 core services; opt-in gitlab/firmware/answer-service/tacacs profiles)
 ├── docker-compose.override.prod.yml.example  # Production overlay (Caddy TLS + resource limits)
 ├── firmware/                 # Firmware server config (profile: firmware)
-│   ├── nginx/                #   Dockerfile, server template, first-run cert/allow-list scripts
+│   ├── nginx/                #   Dockerfile, server template, startup scripts, upload page
+│   ├── jobs/                 #   "Firmware: Upload Link" Job (bind-mounted into the Jobs directory)
 │   └── certs/                #   TLS material (generated/real; gitignored)
 ├── tacacs/                   # TACACS+ server config (profile: tacacs)
 │   ├── Dockerfile            #   tac_plus-ng built from a pinned commit + AD/MAVIS backend
@@ -401,6 +402,7 @@ What `setup.sh` changes on an existing install:
 - **GitLab is pinned.** Without `GITLAB_VERSION`, Compose runs `gitlab/gitlab-ce:latest` as before. `setup.sh` pins the version you run now, so a pull never moves your GitLab data; raise it one step at a time along GitLab's upgrade path. If it can't read the version it warns and leaves `latest`.
 - **`/metrics` needs authentication** (`NAUTOBOT_METRICS_AUTHENTICATED=True`). Give Prometheus an API token (`Authorization: Token <key>`), or set it to `False`.
 - **The firmware admin UI listens on localhost only** (`FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1`). Use an SSH tunnel, or set a management IP.
+- **Firmware uploads by link** (only with the firmware profile on). `FIRMWARE_UPLOAD_TOKEN` is generated, which adds the **Firmware: Upload Link** job to Nautobot. It needs a rebuilt `firmware-download` image (`./setup.sh --build --start`); until then the links return `404` and device downloads work as before. See [Upload by link](#upload-by-link).
 
 Also new in this version, whether or not you re-run `setup.sh`:
 
@@ -502,7 +504,7 @@ Fresh installations via `./setup.sh` on a new host are unaffected — they just 
 | `gitlab_config` | `/etc/gitlab` | GitLab configuration (opt-in) |
 | `gitlab_logs` | `/var/log/gitlab` | GitLab logs (opt-in) |
 | `gitlab_data` | `/var/opt/gitlab` | GitLab repositories and data (opt-in) |
-| `nautobot_firmware` | `/srv` | Firmware images — shared by the Filebrowser UI (read-write) and the nginx download endpoint (read-only). Opt-in |
+| `nautobot_firmware` | `/srv` | Firmware images — shared by the Filebrowser UI and the nginx endpoint (downloads, and uploads by signed link). Opt-in |
 | `nautobot_firmware_db` | `/database` | Filebrowser's user/settings database, kept off the shared volume so it is never served. Opt-in |
 | `nautobot_tacacs` | `/var/lib/tac_plus-ng` | TACACS+ rendered last-good config + accounting logs. Opt-in |
 
@@ -548,6 +550,8 @@ docker compose restart nautobot celery_worker celery_beat
 ```
 
 Then, in the Nautobot UI, go to **Jobs → Jobs**, click **Refresh** if needed, and enable the job. See [`jobs/README.md`](jobs/README.md) for a minimal example.
+
+`jobs/composer_firmware/` is an empty directory Docker creates as the mount point for the composer's own firmware job (`firmware/jobs/`). Leave it there; git does not track it.
 
 ## Secrets Management
 
@@ -676,9 +680,9 @@ It is two small services sharing **one persistent volume**, gated behind the `fi
 | Service | Container | Role | Auth |
 |---------|-----------|------|------|
 | `firmware-filebrowser` | `nautobot-firmware-filebrowser` | [Filebrowser](https://filebrowser.org/) web UI — upload, download, rename, move, delete, make folders | **Authenticated** (admin user from `.env`) |
-| `firmware-download` | `nautobot-firmware-download` | Read-only nginx that serves the *same* files to devices at stable URLs | **Unauthenticated**, restricted by network/ACL |
+| `firmware-download` | `nautobot-firmware-download` | nginx that serves the *same* files to devices at stable URLs (`/images/`, read-only), and takes [uploads by link](#upload-by-link) (`/upload/`) | Downloads: **unauthenticated**, restricted by network/ACL. Uploads: signed link |
 
-A file you upload in the UI is **immediately** downloadable by a device — both services mount the same `nautobot_firmware` volume (the UI read-write, nginx read-only). The download endpoint has directory listing **off**, serves everything as `application/octet-stream`, supports `HEAD` with a correct `Content-Length`, and streams large (~2 GB) images. Cisco's canonical filenames are preserved, so the URL matches the filename.
+A file you upload in the UI is **immediately** downloadable by a device — both services mount the same `nautobot_firmware` volume. The download endpoint has directory listing **off**, serves everything as `application/octet-stream`, supports `HEAD` with a correct `Content-Length`, and streams large (~2 GB) images. Cisco's canonical filenames are preserved, so the URL matches the filename.
 
 ### Start it
 
@@ -715,6 +719,28 @@ The two services join the same Compose network as Nautobot, so the Celery worker
 3. Upload your `.bin` (drag-and-drop or the upload button). Keep the canonical Cisco name, e.g. `cat9k_iosxe.17.09.04.SPA.bin`.
 
 Files are stored in the `nautobot_firmware` Docker volume and persist across restarts.
+
+### Upload by link
+
+A Nautobot Job can make a link for uploading one file from your browser, with no SSH tunnel and no Filebrowser login. It is part of this repo: *nautobot-upgrades* is not needed, and you can use the file for a manual upgrade.
+
+1. Once: run `./setup.sh --with-firmware --build --start` (it generates `FIRMWARE_UPLOAD_TOKEN`), then enable **Firmware: Upload Link** under **Jobs → Jobs**.
+2. Run the job with the exact file name, e.g. `cat9k_iosxe.17.09.04.SPA.bin`. Names can have letters, digits, dot, dash and underscore; no folders.
+3. Open the link in the job log, choose the file and upload it. The page then shows the file's size and its download URL.
+
+What to know:
+
+- **Who can use a link:** anyone who has it and can reach the HTTPS port, including anyone who can view the job result or the `nautobot-celery-worker` container log. It is not tied to a user, and `FIRMWARE_ALLOWED_CIDRS` does not apply to it. Allow only people you trust to run the job.
+- **What a link can do:** create that one file. It can't replace, delete or list anything. It must be used within 30 minutes; an upload that has started may take longer.
+- **Existing names are refused** (`409`). To replace a file, delete it in Filebrowser first. One gap: if two uploads of the same new name run at the same time, the one that finishes last wins.
+- **Filebrowser** can rename and delete files uploaded by link. The `.incoming` folder it shows holds uploads in progress; leave it alone (if it gets deleted, uploads fail with `500` until `docker restart nautobot-firmware-download`).
+- **Limit:** 8 GB per file. There is no checksum check: compare the file with the vendor's checksum, for example with `verify /md5` on the device.
+- **Certificate:** with the default self-signed certificate the browser shows a warning first. Someone who can intercept that connection could change the upload, so install a certificate your browsers trust (see [TLS](#tls)) outside a lab.
+- **Address:** the link uses the host and port of `FIRMWARE_BASE_URL_HTTPS`. If browsers need another name, set `FIRMWARE_UPLOAD_URL`. If `FIRMWARE_BIND_ADDRESS` is a device-only interface, browsers can't reach the page.
+- **Replace the token:** empty `FIRMWARE_UPLOAD_TOKEN` in `.env`, run `./setup.sh`, then `docker compose up -d`. Links already given out stop working.
+- **Turn it off:** `setup.sh` generates the token again while the firmware profile is on, so to keep uploads off set `FIRMWARE_UPLOAD_TOKEN=off` and run `docker compose up -d`. The job goes away too. If you turn off the firmware server with `--without-firmware`, empty the token as well, or the job stays without a server behind it.
+
+If the page or the job is missing, `docker logs nautobot-firmware-download` says whether uploads are on, and why not.
 
 ### Device download URL
 
@@ -755,6 +781,8 @@ All tunables live in `.env` (documented in `env.example`). Defaults are chosen t
 | `FIRMWARE_ADMIN_PASSWORD` | *(generated)* | Filebrowser admin password. Generated by `setup.sh`; never hard-coded in compose. |
 | `FIRMWARE_BASE_URL` | *(derived, HTTP)* | Device-facing **default** base URL for firmware downloads, e.g. `http://192.0.2.10/images/` (the port is omitted when `FIRMWARE_HTTP_PORT` is 80). Plain HTTP because device TLS clients reject the self-signed cert. Not used by the firmware containers — `.env` is the `env_file` for every Nautobot container, so it reaches the **Celery worker**, where the *nautobot-upgrades* "Register IOS-XE Image" job builds `download_url` as `<base>/<filename>`. `setup.sh` derives it from the host's **primary IP** (routing table — never DNS or `hostname`, since lab devices dial back by IP); pin it explicitly with `./setup.sh --firmware-url <url>`. Empty ⇒ the job requires a per-run URL instead of guessing. |
 | `FIRMWARE_BASE_URL_HTTPS` | *(derived)* | HTTPS variant of the base URL, e.g. `https://192.0.2.10:9443/images/`. Stored per image only when the Register job's **use HTTPS URL** option is selected — sensible once a CA-issued cert the devices trust is installed. |
+| `FIRMWARE_UPLOAD_TOKEN` | *(generated)* | Signs [upload links](#upload-by-link): 32 to 128 letters and digits. `setup.sh` generates it when the firmware profile is on. Anything else means no upload endpoint and no job. |
+| `FIRMWARE_UPLOAD_URL` | *(unset)* | Address of the upload page, if browsers reach this host by another name than devices do, e.g. `https://firmware.example.com:9443/upload/`. |
 | `FIRMWARE_INTERNAL_URL` | *(unset)* | Optional override for the URL the worker uses to *validate* images. The job's built-in default, `http://firmware-download/images/`, resolves on the Compose network — normally leave unset. |
 
 After changing any of these, re-create the affected service:
@@ -763,7 +791,7 @@ After changing any of these, re-create the affected service:
 docker compose --profile firmware up -d firmware-download firmware-filebrowser
 ```
 
-`FIRMWARE_BASE_URL` and `FIRMWARE_BASE_URL_HTTPS` are the exception — they are consumed by the **Celery worker**, not the firmware services, so after changing them refresh the core stack instead (`docker compose up -d` re-creates containers whose environment changed).
+`FIRMWARE_BASE_URL`, `FIRMWARE_BASE_URL_HTTPS` and the two `FIRMWARE_UPLOAD_*` variables are the exception — the Nautobot containers read them, so after changing them run a full `docker compose up -d` instead (it re-creates containers whose environment changed).
 
 ### Restricting source networks
 
@@ -795,10 +823,10 @@ IOS-XE `copy https:` **validates the server certificate against the device's tru
 
 ### Register an image in Nautobot
 
-This server only hosts the file; you still tell Nautobot about it. The URL you serve **is** the value Nautobot hands to the device. Two ways:
+This server only hosts the file. Registering it is optional: a manual upgrade can use the download URL directly. To let Nautobot track the image or hand its URL to a device, tell Nautobot about it in one of two ways:
 
 - **Manually:** in Nautobot, create/edit a **Device Software Image File** (`dcim.SoftwareImageFile`) and set **`download_url`** to the file's URL, e.g. `http://192.0.2.10/images/cat9k_iosxe.17.09.04.SPA.bin` (plus its checksum and size). Use the `https://<host>:9443/images/...` form only once devices trust the server certificate (see [TLS](#tls)).
-- **Via the job:** run the **"Register IOS-XE Image"** job (from the companion *nautobot-upgrades* repo) with just the uploaded **filename** — the job builds the URL as `<FIRMWARE_BASE_URL>/<filename>` from the worker's environment.
+- **Via the job (only if you use *nautobot-upgrades*):** run the **"Register IOS-XE Image"** job (from the companion *nautobot-upgrades* repo) with just the uploaded **filename** — the job builds the URL as `<FIRMWARE_BASE_URL>/<filename>` from the worker's environment.
 
 **How the job finds the base URL:** `.env` is the `env_file` for every Nautobot container, so the `FIRMWARE_BASE_URL` value that `setup.sh` writes there (host primary IP + `FIRMWARE_HTTP_PORT`, e.g. `http://192.0.2.10/images/`) lands in the Celery worker's environment, where the job reads it. Selecting the job's **use HTTPS URL** option makes it read `FIRMWARE_BASE_URL_HTTPS` instead (host + `FIRMWARE_HTTPS_PORT`) — use that once devices trust the server certificate. The job's per-run *Firmware base URL* field can normally stay blank; fill it (or the full *Download URL override*) only to deviate for a single run. If either variable changes, run `docker compose up -d` so the worker container picks up the new value.
 

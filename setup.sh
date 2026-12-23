@@ -2436,6 +2436,24 @@ EOF
 fi
 echo "  .env: active profiles: '${NEW_PROFILES:-none}' (add-ons start with the stack: up -d, reboot, systemd)"
 
+# Firmware upload link: the token the Nautobot Job signs with and nginx
+# checks (README: Upload by link).  Only with the firmware profile on, since
+# the Job shows up in Nautobot once a token is set.  An existing one is
+# kept: a new one would break the links already given out.
+if [[ -f "$ENV_FILE" && ",${NEW_PROFILES}," == *,firmware,* && -z "$(env_value FIRMWARE_UPLOAD_TOKEN)" ]]; then
+    FW_UPLOAD_TOKEN="$(generate_alphanum 48)"
+    if grep -qE '^FIRMWARE_UPLOAD_TOKEN=' "$ENV_FILE"; then
+        set_env_var FIRMWARE_UPLOAD_TOKEN "$FW_UPLOAD_TOKEN"
+    else
+        printf '\n# Signs firmware upload links (README: Upload by link).  Empty = off.\nFIRMWARE_UPLOAD_TOKEN=%s\n' "$FW_UPLOAD_TOKEN" >> "$ENV_FILE"
+        # A new install (no backup) has nothing to migrate.
+        if [[ -n "$ENV_BACKUP" ]]; then
+            MIGRATION_NOTES+=("New Job 'Firmware: Upload Link' uploads firmware from the browser.  It needs a rebuilt firmware-download ('./setup.sh --build --start', unless this run does that); then enable it under Jobs.")
+        fi
+    fi
+    echo "  .env: FIRMWARE_UPLOAD_TOKEN generated (${#FW_UPLOAD_TOKEN} chars)"
+fi
+
 # GitLab: compose runs GITLAB_VERSION, or 'latest' when unset (as it always
 # did).  GitLab can't skip required upgrade stops or go back, so pin the
 # version an existing install runs now; a new install gets the tested one.
@@ -3197,6 +3215,23 @@ if [[ -d "$TEMPLATES_HOST_DIR" ]]; then
             echo "           On SELinux-enforcing hosts you may also need:" >&2
             echo "             sudo chcon -Rt container_file_t '${TEMPLATES_HOST_DIR}'" >&2
         fi
+    fi
+fi
+
+# The same for ./firmware/jobs (the upload-link Job): if Nautobot can't read
+# it, the Job is just missing.
+FW_JOBS_HOST_DIR="${SCRIPT_DIR}/firmware/jobs"
+if [[ -d "$FW_JOBS_HOST_DIR" ]] && ! check_bind_dir_file_readable "$FW_JOBS_HOST_DIR" __init__.py; then
+    echo "  firmware/jobs/ — NOT readable by container user (UID ${NAUTOBOT_UID})"
+    echo "  Repairing: adding world-read (chmod -R o+rX) via helper container..."
+    docker run --rm -v "${FW_JOBS_HOST_DIR}:/check" "$HELPER_IMAGE" chmod -R o+rX /check || true
+    if check_bind_dir_file_readable "$FW_JOBS_HOST_DIR" __init__.py; then
+        echo "  Repaired — firmware/jobs/ is now readable."
+        MIGRATION_NOTES+=("firmware/jobs/ was not readable by Nautobot; now repaired.  Apply it with 'docker compose restart nautobot celery_worker celery_beat'.")
+    else
+        echo "  WARNING: firmware/jobs/ is still not readable as UID ${NAUTOBOT_UID}, so the" >&2
+        echo "           'Firmware: Upload Link' job will be missing.  Fix manually:" >&2
+        echo "             sudo chmod -R o+rX '${FW_JOBS_HOST_DIR}'" >&2
     fi
 fi
 
