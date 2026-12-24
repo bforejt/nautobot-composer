@@ -15,6 +15,7 @@ from unittest import mock
 
 import nautobot.core.settings  # noqa: F401
 from django.core.exceptions import ObjectDoesNotExist
+from nautobot.extras.secrets.exceptions import SecretValueNotFoundError
 
 CONFIG = pathlib.Path(__file__).resolve().parent.parent / "nautobot_config.py"
 KEYS = (
@@ -177,8 +178,17 @@ class DeviceCredentialsTest(unittest.TestCase):
         self.assertEqual(self.creds({"password": "p"}), ("env-user", "p", "p"))
 
     def test_unreadable_secret_is_an_error(self):
-        with self.assertRaises(PermissionError):
-            self.creds({"username": "u", "password": PermissionError()})
+        # Golden Config logs only this type, and only passes it on with the
+        # `E2 prefix.  The base image doesn't have the package, hence the stub.
+        class NornirNautobotException(Exception):
+            pass
+
+        stub = mock.Mock(NornirNautobotException=NornirNautobotException)
+        modules = {"nornir_nautobot": mock.Mock(exceptions=stub), "nornir_nautobot.exceptions": stub}
+        unreadable = SecretValueNotFoundError("lab-password", "text-file", "not found")
+        with mock.patch.dict("sys.modules", modules):
+            with self.assertRaisesRegex(NornirNautobotException, "^`E2000:` .*lab-password"):
+                self.creds({"username": "u", "password": unreadable})
 
     def test_nornir_uses_it(self):
         settings = load_config().PLUGINS_CONFIG["nautobot_plugin_nornir"]["nornir_settings"]

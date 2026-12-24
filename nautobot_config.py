@@ -280,6 +280,9 @@ class DeviceCredentials:
         pass
 
     def get_device_creds(self, device):
+        # Imported here, not at the top: this file loads before Nautobot is ready.
+        from nautobot.extras.secrets.exceptions import SecretError
+
         def value(secret_type, default):
             if device.secrets_group is None:
                 return default
@@ -287,6 +290,13 @@ class DeviceCredentials:
                 return device.secrets_group.get_secret_value("Generic", secret_type, obj=device)
             except ObjectDoesNotExist:
                 return default
+            except SecretError as err:
+                from nornir_nautobot.exceptions import NornirNautobotException
+
+                # Golden Config logs only this type, and passes it on only if
+                # it starts with `E1 or `E2.  Anything else can end the job
+                # without an error.
+                raise NornirNautobotException(f"`E2000:` {device}: {err}") from err
 
         password = value("password", NAPALM_PASSWORD)
         return value("username", NAPALM_USERNAME), password, value("secret", os.getenv("DEVICE_SECRET")) or password

@@ -23,7 +23,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, the firmware admin UI listens on localhost only, and GitLab is pinned to the version you run.
 > - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
 > - **TACACS+:** devices without a tag in Nautobot are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login.
-> - **Golden Config** logs in with the device's Secrets Group if it has one, and only otherwise with `NAPALM_*` from `.env`.
+> - **Golden Config** logs in with the device's Secrets Group (access type Generic); `NAPALM_*` from `.env` is only for what the group doesn't have, and for devices without a group.
 > - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
 > - **`reset.sh`** refuses to touch volumes that belong to another checkout.
 >
@@ -276,7 +276,11 @@ Golden Config, Device Onboarding's **Sync Network Data** job and a device's own 
 1. The device's **Secrets Group**, if it has one: the username, password and (optional) secret with access type **Generic**. Any provider works; see [Secrets Management](#secrets-management).
 2. Anything the group doesn't have, and every device without a group, comes from `.env` (below).
 
-If a secret can't be read (a missing file, for example), the job logs an error naming it and logs in to none of its devices; it doesn't try the `.env` login instead. Device Onboarding's **Sync Devices** job uses the Secrets Group you pick in its form, or `.env` if you pick none.
+Entries with another access type, such as HTTP(S) or SSH, are ignored.
+
+If a secret can't be read (a missing file, for example), the job doesn't try the `.env` login instead. It stops for every device in that run, and the job result names the device and the secret. This includes Golden Config's **Intended** and **Compliance** jobs, which never log in but look up the logins too. The job itself is marked failed only if you tick **Fail job on task failure**. Without that tick, **Sync Network Data** logs the problem as *info*, not as an error.
+
+Device Onboarding's **Sync Devices** job doesn't look at the device's group or `.env`: it needs a Secrets Group picked in its form, or named in its CSV file.
 
 To set the fallback login in `.env`:
 
@@ -457,7 +461,7 @@ What `setup.sh` changes on an existing install:
 Also new in this version, whether or not you re-run `setup.sh`:
 
 - **Firmware: Report and Firmware: Remove Files** are two new jobs, there when the firmware profile is in `.env` (see [Report and remove files](#report-and-remove-files)). They work on the firmware volume, so `docker compose up -d` recreates the web and worker containers with it. If upload links already work here, nothing needs a rebuild. With `FIRMWARE_UPLOAD_TOKEN=off` or an older `firmware-download` image, rebuild that image (`./setup.sh --build --start`), or Remove Files can't delete. Installs without the firmware server get the volume too (`<project>_nautobot_firmware`), empty and unused.
-- **Golden Config uses Secrets Groups.** Its jobs, and Device Onboarding's **Sync Network Data**, used only `NAPALM_USERNAME` and `NAPALM_PASSWORD` from `.env`. They now use the device's Secrets Group first (access type Generic), so check that the login in it works. Devices without a group still use `.env`. See [Device credentials](#device-credentials).
+- **Golden Config uses Secrets Groups.** Its jobs, and Device Onboarding's **Sync Network Data**, used only `NAPALM_USERNAME` and `NAPALM_PASSWORD` from `.env`. They now use the device's Secrets Group first (access type Generic), so check that the login in it works. One secret that can't be read stops the whole run, for the Intended and Compliance jobs too. Devices without a group still use `.env`. See [Device credentials](#device-credentials).
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
@@ -624,8 +628,9 @@ Operational secrets — device credentials for jobs, Git tokens for repo sync, A
 # 2. In Nautobot (once per secret, not per rotation):
 #    Secrets > Add:  Provider = "Text File",  Path = /opt/nautobot/secrets/iosxe-password
 #    Verify with the "Check Secret" button.
-# 3. Attach to a Secrets Group (e.g. as HTTP(S)/username + password) and assign
-#    the group to devices — jobs resolve credentials through it automatically.
+# 3. Attach to a Secrets Group (as Generic/username + password, the access type
+#    Golden Config and the device tabs read) and assign the group to devices —
+#    jobs resolve credentials through it automatically.
 ```
 
 Rotation is step 1 alone: the provider re-reads the file on every access, so the next job run uses the new value with zero restarts. The helper writes atomically (temp file + rename), strips trailing newlines, and sets ownership/permissions (mode `640`, group `999` = the container user; the directory is `750`). The provider's path field supports Jinja — `/opt/nautobot/secrets/{{ obj.location.name }}-password` fans one Secret record out to per-site files.
