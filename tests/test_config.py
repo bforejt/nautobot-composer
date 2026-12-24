@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import nautobot.core.settings  # noqa: F401
+from django.core.exceptions import ObjectDoesNotExist
 
 CONFIG = pathlib.Path(__file__).resolve().parent.parent / "nautobot_config.py"
 KEYS = (
@@ -25,6 +26,9 @@ KEYS = (
     "NAUTOBOT_SESSION_COOKIE_AGE",
     "NAUTOBOT_SSO_BACKEND",
     "NAPALM_TIMEOUT",
+    "NAPALM_USERNAME",
+    "NAPALM_PASSWORD",
+    "DEVICE_SECRET",
 )
 
 
@@ -141,6 +145,44 @@ class OptionalAppsTest(unittest.TestCase):
         self.assertEqual(self.plugins(*both), self.plugins() + both)
         for name in both:
             self.assertEqual(self.plugins(name), self.plugins() + [name])
+
+
+class DeviceCredentialsTest(unittest.TestCase):
+    """The device's Secrets Group first (access type Generic), then .env."""
+
+    ENV = {"NAPALM_USERNAME": "env-user", "NAPALM_PASSWORD": "env-pw"}
+
+    def creds(self, group=None):
+        def get_secret_value(access_type, secret_type, obj=None):
+            self.assertEqual(access_type, "Generic")
+            self.assertIs(obj, device)
+            if secret_type not in group:
+                raise ObjectDoesNotExist
+            if isinstance(group[secret_type], Exception):
+                raise group[secret_type]
+            return group[secret_type]
+
+        secrets_group = None if group is None else mock.Mock(get_secret_value=get_secret_value)
+        device = mock.Mock(secrets_group=secrets_group)
+        return load_config(self.ENV).DeviceCredentials().get_device_creds(device)
+
+    def test_no_group_uses_env(self):
+        self.assertEqual(self.creds(), ("env-user", "env-pw", "env-pw"))
+
+    def test_group_wins(self):
+        self.assertEqual(self.creds({"username": "u", "password": "p"}), ("u", "p", "p"))
+        self.assertEqual(self.creds({"username": "u", "password": "p", "secret": "s"}), ("u", "p", "s"))
+
+    def test_missing_parts_come_from_env(self):
+        self.assertEqual(self.creds({"password": "p"}), ("env-user", "p", "p"))
+
+    def test_unreadable_secret_is_an_error(self):
+        with self.assertRaises(PermissionError):
+            self.creds({"username": "u", "password": PermissionError()})
+
+    def test_nornir_uses_it(self):
+        settings = load_config().PLUGINS_CONFIG["nautobot_plugin_nornir"]["nornir_settings"]
+        self.assertEqual(settings["credentials"], "nautobot_config.DeviceCredentials")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, the firmware admin UI listens on localhost only, and GitLab is pinned to the version you run.
 > - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
 > - **TACACS+:** devices without a tag in Nautobot are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login.
+> - **Golden Config** logs in with the device's Secrets Group if it has one, and only otherwise with `NAPALM_*` from `.env`.
 > - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
 > - **`reset.sh`** refuses to touch volumes that belong to another checkout.
 >
@@ -234,7 +235,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `NAUTOBOT_SUPERUSER_*` | Initial admin account credentials |
-| `NAPALM_USERNAME` / `NAPALM_PASSWORD` / `NAPALM_TIMEOUT` | Device credentials for Apps that use NAPALM (Golden Config, Device Onboarding, etc.) |
+| `NAPALM_USERNAME` / `NAPALM_PASSWORD` / `NAPALM_TIMEOUT` | Device login for devices without a Secrets Group ([Device credentials](#device-credentials)) |
 | `NAUTOBOT_REDIS_PASSWORD` | Valkey password, required by the server when set. `setup.sh` generates one (and adds it to an older `.env` on a re-run) |
 | `REDIS_MAXMEMORY` | Valkey/Redis memory cap (default: `512mb`). At the cap only cache entries are evicted, never Celery's job queues |
 | `NAUTOBOT_METRICS_AUTHENTICATED` | `/metrics` needs a login or API token (`setup.sh` writes `True`; unset means open); set `False` for an unauthenticated Prometheus scraper |
@@ -268,9 +269,16 @@ The `--allow-production-destroy` flag on `reset.sh` and `load-test-data.sh` is d
 
 Even with both flags, production destruction is never fully non-interactive — you always have to type the env name.
 
-### NAPALM device credentials
+### Device credentials
 
-Several Apps (Golden Config, Device Onboarding, and others) use [NAPALM](https://napalm.readthedocs.io/) to connect to network devices. To enable device interaction, set these in `.env`:
+Golden Config, Device Onboarding's **Sync Network Data** job and a device's own **Status** and **Configuration** tabs all find a device's login the same way:
+
+1. The device's **Secrets Group**, if it has one: the username, password and (optional) secret with access type **Generic**. Any provider works; see [Secrets Management](#secrets-management).
+2. Anything the group doesn't have, and every device without a group, comes from `.env` (below).
+
+If a secret can't be read (a missing file, for example), the job logs an error naming it and logs in to none of its devices; it doesn't try the `.env` login instead. Device Onboarding's **Sync Devices** job uses the Secrets Group you pick in its form, or `.env` if you pick none.
+
+To set the fallback login in `.env`:
 
 ```env
 NAPALM_USERNAME=netadmin
@@ -278,13 +286,11 @@ NAPALM_PASSWORD=<device-password>
 NAPALM_TIMEOUT=30
 ```
 
-Restart the Nautobot services to pick up the changes:
-
 ```bash
 docker compose up -d   # recreates containers with the new env
 ```
 
-Left blank by default — Apps that don't use NAPALM are unaffected, and Apps that do will error with a clear credential message if they need them and haven't got them. For per-device credential overrides, use Nautobot's built-in **Secrets** framework instead of these globals.
+They are blank by default: a device with no Secrets Group then gets a blank login, which it refuses.
 
 ### nautobot_config.py
 
@@ -451,6 +457,7 @@ What `setup.sh` changes on an existing install:
 Also new in this version, whether or not you re-run `setup.sh`:
 
 - **Firmware: Report and Firmware: Remove Files** are two new jobs, there when the firmware profile is in `.env` (see [Report and remove files](#report-and-remove-files)). They work on the firmware volume, so `docker compose up -d` recreates the web and worker containers with it. If upload links already work here, nothing needs a rebuild. With `FIRMWARE_UPLOAD_TOKEN=off` or an older `firmware-download` image, rebuild that image (`./setup.sh --build --start`), or Remove Files can't delete. Installs without the firmware server get the volume too (`<project>_nautobot_firmware`), empty and unused.
+- **Golden Config uses Secrets Groups.** Its jobs, and Device Onboarding's **Sync Network Data**, used only `NAPALM_USERNAME` and `NAPALM_PASSWORD` from `.env`. They now use the device's Secrets Group first (access type Generic), so check that the login in it works. Devices without a group still use `.env`. See [Device credentials](#device-credentials).
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.

@@ -12,6 +12,7 @@ import os
 import re
 
 import nautobot
+from django.core.exceptions import ObjectDoesNotExist
 from nautobot.core.settings import *  # noqa: F403  pylint: disable=wildcard-import,unused-wildcard-import
 from nautobot.core.settings_funcs import is_truthy, parse_redis_connection
 
@@ -264,6 +265,33 @@ NAPALM_USERNAME = os.getenv("NAPALM_USERNAME", "")
 NAPALM_PASSWORD = os.getenv("NAPALM_PASSWORD", "")
 NAPALM_TIMEOUT = _env_int("NAPALM_TIMEOUT", 30)
 
+
+class DeviceCredentials:
+    """Device logins for the Golden Config jobs and Device Onboarding's Sync Network Data.
+
+    From the device's Secrets Group (access type Generic); what the group
+    doesn't have, or a device without one, uses NAPALM_* from .env.  That is
+    how Nautobot's own device tabs do it.  nautobot-plugin-nornir's classes do
+    only one or the other: its default reads .env and ignores Secrets Groups.
+    A secret that can't be read is an error, not a reason to try another login.
+    """
+
+    def __init__(self, params=None):
+        pass
+
+    def get_device_creds(self, device):
+        def value(secret_type, default):
+            if device.secrets_group is None:
+                return default
+            try:
+                return device.secrets_group.get_secret_value("Generic", secret_type, obj=device)
+            except ObjectDoesNotExist:
+                return default
+
+        password = value("password", NAPALM_PASSWORD)
+        return value("username", NAPALM_USERNAME), password, value("secret", os.getenv("DEVICE_SECRET")) or password
+
+
 # ---------------------------------------------------------------------------
 # Apps (Plugins)
 # ---------------------------------------------------------------------------
@@ -294,6 +322,14 @@ OPTIONAL_APPS = ("nautobot_design_builder", "nautobot_secrets_providers")
 PLUGINS += [app for app in OPTIONAL_APPS if app not in PLUGINS and importlib.util.find_spec(app)]
 
 PLUGINS_CONFIG = {
+    "nautobot_plugin_nornir": {
+        # Only "credentials" differs from the plugin's defaults; older releases need all three.
+        "nornir_settings": {
+            "inventory": "nautobot_plugin_nornir.plugins.inventory.nautobot_orm.NautobotORMInventory",
+            "credentials": "nautobot_config.DeviceCredentials",
+            "runner": {"options": {"num_workers": 20}},
+        },
+    },
     "nautobot_ssot": {
         "hide_example_jobs": True,
     },
