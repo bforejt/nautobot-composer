@@ -146,7 +146,7 @@ nautobot-composer/
 ├── backup.sh                 # Back up database and/or media files
 ├── restore.sh                # Restore database and/or media from backup
 ├── load-test-data.sh         # One-shot synthetic data loader (fresh-install only)
-├── add-secret.sh             # Create/rotate a secret file for the text-file provider (hidden prompt or stdin)
+├── add-secret.sh             # Create/rotate a secret file for the text-file provider (hidden prompt or stdin); change the TACACS+ break-glass password
 ├── install-systemd.sh        # Optional Linux systemd service installer
 ├── systemd/
 │   └── nautobot-composer.service   # Systemd unit template
@@ -1074,12 +1074,13 @@ Force an immediate reconcile instead of waiting for `TACACS_RENDER_INTERVAL`: `d
 A single **local** priv-15 account that authenticates on the server against a crypt hash — AD/MAVIS is **never consulted** for this username (per-username routing, not a fall-back), so it works even when Active Directory *and* Nautobot are both down. `setup.sh --with-tacacs` generates it automatically: a random password (printed once), hashed with `openssl passwd -6`, stored as `./secrets/tacacs/breakglass.hash`. The renderer emits it into every config — the seed included — so it's live from first boot.
 
 - **Why a file, not `.env`:** a SHA-512 crypt hash (`$6$…`) is full of `$`, which Docker Compose treats as `${variable}` interpolation and would silently mangle. Only the (dollar-free) `TACACS_BREAKGLASS_USER` lives in `.env`; the hash lives in `./secrets/tacacs/`, alongside the per-device keys.
-- **Rotate / set your own:** overwrite the hash file and reload —
+- **Change or replace a lost password:** the current one can't be read back, because only its hash is stored. Set a new one, with the TACACS+ container running:
 
   ```bash
-  openssl passwd -6 > ./secrets/tacacs/breakglass.hash    # prompts for the new password
-  docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot
+  ./add-secret.sh --tacacs-breakglass    # hidden prompt; or pipe the password in
   ```
+
+  The new password replaces the old one within about 10 seconds, without a restart. If Nautobot is unreachable, the server keeps its last config and with it the **old** password; the script then says so, and the server picks up the new one when Nautobot is back.
 
 - **Disable it:** delete `./secrets/tacacs/breakglass.hash` and re-render — no hash file, no break-glass user.
 - **Security trade-off:** this is a *standing* credential, always accepted, not one that only unlocks when AD is down. That's the point (total-outage access), but treat the printed password like a root password: store it in your password manager, and it never leaves the server as anything but a one-way hash. It complements — doesn't replace — each device's own `local` fallback (below): this one lives on the TACACS+ server, so it's shared across every device instead of a separate secret per box.

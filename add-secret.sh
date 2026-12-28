@@ -12,6 +12,8 @@
 #   ./add-secret.sh <name>              Prompt for the value (input hidden)
 #   some-command | ./add-secret.sh <name>   Read the value from stdin
 #                                            (trailing newlines stripped)
+#   ./add-secret.sh --tacacs-breakglass     Change the TACACS+ break-glass
+#                                            password (prompt or stdin)
 #
 # Then, in Nautobot (once per secret, not per rotation):
 #   Secrets > Add:  Provider = "Text File",
@@ -42,6 +44,7 @@ usage() {
     cat <<'HELP'
 Usage: ./add-secret.sh <name>
        some-command | ./add-secret.sh <name>
+       ./add-secret.sh --tacacs-breakglass
 
 Creates (or rotates) ./secrets/<name> for Nautobot's "text file" secrets
 provider.  Interactive runs prompt with hidden input; piped input is taken
@@ -51,7 +54,16 @@ After creating a NEW secret, register it once in Nautobot:
   Secrets > Add:  Provider = "Text File",
                   Path = /opt/nautobot/secrets/<name>
 Rotations need nothing further — the file is re-read on next access.
+
+--tacacs-breakglass changes the password of the TACACS+ server's local
+emergency admin instead.  Only its hash is stored, and the running server
+loads it within seconds.  The tacacs container must be running.
 HELP
+}
+
+# docker compose exec in the tacacs container.
+tacacs_exec() {
+    (cd "$SCRIPT_DIR" && docker compose exec -T tacacs "$@")
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -64,10 +76,19 @@ if [[ $# -ne 1 ]]; then
 fi
 
 NAME="$1"
-
+LABEL="'${NAME}'"
+BREAKGLASS=false
+if [[ "$NAME" == "--tacacs-breakglass" ]]; then
+    BREAKGLASS=true
+    NAME="tacacs/breakglass.hash"
+    if ! BG_USER="$(tacacs_exec printenv TACACS_BREAKGLASS_USER </dev/null)"; then
+        echo "ERROR: the tacacs container of this folder is not running — start it first: docker compose up -d tacacs" >&2
+        exit 1
+    fi
+    LABEL="TACACS+ user '${BG_USER}'"
 # The name becomes a filename inside the mounted directory — keep it to a
 # safe character set and refuse anything path-like.
-if [[ ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+elif [[ ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     echo "ERROR: secret name must match [A-Za-z0-9][A-Za-z0-9._-]* (no slashes, no leading dot)." >&2
     exit 1
 fi
@@ -85,7 +106,7 @@ ACTION="Created"
 if [[ -t 0 ]]; then
     # Interactive: hidden prompt, typed twice to catch typos you can't see.
     # IFS= keeps leading/trailing blanks — they are part of the secret.
-    IFS= read -rs -p "Value for '${NAME}': " VALUE;  echo >&2
+    IFS= read -rs -p "Value for ${LABEL}: " VALUE;  echo >&2
     IFS= read -rs -p "Confirm value:        " CONFIRM; echo >&2
     if [[ "$VALUE" != "$CONFIRM" ]]; then
         echo "ERROR: values do not match — nothing written." >&2
@@ -102,6 +123,16 @@ fi
 if [[ -z "$VALUE" ]]; then
     echo "ERROR: empty value — nothing written." >&2
     exit 1
+fi
+
+if [[ "$BREAKGLASS" == true ]]; then
+    # Hashed in the container: macOS's own openssl has no SHA-512 crypt.
+    # Two lines would give two hashes, which the pattern refuses.
+    VALUE="$(printf '%s\n' "$VALUE" | tacacs_exec openssl passwd -6 -stdin)" || VALUE=""
+    if [[ ! "$VALUE" =~ ^\$6\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+$ ]]; then
+        echo "ERROR: could not hash the password — nothing written." >&2
+        exit 1
+    fi
 fi
 
 # --- write the file ---------------------------------------------------------
@@ -128,7 +159,19 @@ chmod 640 "$TARGET" 2>/dev/null || \
 
 echo "${ACTION}: ${TARGET}  (mode 640, group ${NAUTOBOT_GID})"
 echo
-if [[ "$ACTION" == "Created" ]]; then
+if [[ "$BREAKGLASS" == true ]]; then
+    # The renderer keeps the last config, and still reports success, while
+    # Nautobot is unreachable: check that the new hash is really in there.
+    tacacs_exec python3 /usr/local/lib/tacacs/render.py --oneshot </dev/null || true
+    if ! tacacs_exec grep -qFf /secrets/tacacs/breakglass.hash /var/lib/tac_plus-ng/current.cfg </dev/null; then
+        echo "WARNING: the new password is saved but NOT active: the server still uses the old" >&2
+        echo "         one.  Is Nautobot running?  The server retries by itself; to retry now:" >&2
+        echo "         docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot" >&2
+        exit 1
+    fi
+    echo "The new password for '${BG_USER}' replaces the old one within about 10 seconds."
+    echo "Then test it on one device, and save it: only the hash is stored."
+elif [[ "$ACTION" == "Created" ]]; then
     echo "Register it in Nautobot (once):"
     echo "  Secrets > Add"
     echo "    Provider: Text File"

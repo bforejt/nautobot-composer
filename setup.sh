@@ -2735,7 +2735,7 @@ mkdir -p "${SECRETS_HOST_DIR}/nodes"
 # and Nautobot are both down — a standing emergency login.  The hash lives in
 # a FILE, not .env: a '$'-laden crypt hash cannot survive Compose's ${...}
 # interpolation.  Generated once with a strong random password (printed
-# below); replace the file (openssl passwd -6 …) to rotate it.  All tiers —
+# below); './add-secret.sh --tacacs-breakglass' changes it.  All tiers —
 # emergency device access is wanted everywhere.  The recursive chown below
 # then gives the file the same 640/stack-GID ownership as the rest of secrets.
 if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
@@ -2757,6 +2757,7 @@ if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
     BG_HASH_FILE="${SECRETS_HOST_DIR}/tacacs/breakglass.hash"
     if [[ -s "$BG_HASH_FILE" ]]; then
         echo "  TACACS+ break-glass hash present (secrets/tacacs/breakglass.hash) — leaving it untouched."
+        echo "    (new password: ./add-secret.sh --tacacs-breakglass)"
     else
         BG_USER="$(env_value TACACS_BREAKGLASS_USER)"; BG_USER="${BG_USER:-breakglass}"
         BG_PW="$(generate_alphanum 20)"
@@ -2765,7 +2766,7 @@ if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
             printf '%s\n' "$BG_HASH" > "$BG_HASH_FILE"
             echo "  Generated a TACACS+ break-glass local admin (works even when AD/Nautobot are down):"
             echo "    username: ${BG_USER}"
-            echo "    password: ${BG_PW}   <- save this; only the hash is stored (replace the file to rotate)"
+            echo "    password: ${BG_PW}   <- save this; only the hash is stored (change it: ./add-secret.sh --tacacs-breakglass)"
         else
             echo "  WARNING: could not hash the TACACS+ break-glass password (openssl -6 unavailable)."
             echo "           Create it manually, e.g.:  openssl passwd -6 > secrets/tacacs/breakglass.hash"
