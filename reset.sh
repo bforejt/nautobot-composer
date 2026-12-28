@@ -121,6 +121,7 @@ GITLAB_VOLUMES=(
 FIRMWARE_VOLUMES=(
     # Firmware server — opt-in profile (Compose-managed, project-prefixed)
     "${PROJECT_NAME}_nautobot_firmware"
+    # Left by File Browser, which this project no longer has.
     "${PROJECT_NAME}_nautobot_firmware_db"
 )
 ANSWER_VOLUMES=(
@@ -168,13 +169,9 @@ Usage: $0 [--force] [--keep-gitlab] [--keep-firmware] [--keep-answer-service]
   --keep-gitlab                 Leave the GitLab add-on alone: its container
                                 keeps running and gitlab_config/logs/data
                                 volumes are not removed.
-  --keep-firmware               Leave the firmware add-on alone: its containers
-                                keep running, the nautobot_firmware* volumes
+  --keep-firmware               Leave the firmware add-on alone: its container
+                                keeps running, the nautobot_firmware* volumes
                                 and the built firmware-download image survive.
-                                NOTE: unless you also pass --keep-env, the
-                                regenerated .env gets a NEW firmware admin
-                                password that the surviving Filebrowser DB
-                                does not know — the OLD password stays valid.
   --keep-answer-service         Leave the answer-service add-on alone: its
                                 container keeps running, the
                                 nautobot_answer_data volume (one-time install
@@ -352,8 +349,8 @@ fi
 # volume ownership" below.)
 
 if [[ "$KEEP_FIRMWARE" == true ]]; then
-    KEPT_SUMMARY+=( "Firmware add-on (containers, volumes: ${FIRMWARE_VOLUMES[*]}, built image)" )
-    KEPT_SERVICES+="firmware-filebrowser firmware-download "
+    KEPT_SUMMARY+=( "Firmware add-on (container, volumes: ${FIRMWARE_VOLUMES[*]}, built image)" )
+    KEPT_SERVICES+="firmware-download "
 else
     ALL_VOLUMES+=( "${FIRMWARE_VOLUMES[@]}" )
 fi
@@ -939,14 +936,6 @@ elif [[ "$DRY_RUN" == true ]]; then
 else
     rm "$ENV_FILE"
     echo "  $ENV_FILE — removed"
-    if [[ "$KEEP_FIRMWARE" == true ]]; then
-        echo ""
-        echo "  NOTE: --keep-firmware preserved the Filebrowser database, which still"
-        echo "        holds the OLD firmware admin password.  The password in a freshly"
-        echo "        generated .env will NOT be applied to the existing database."
-        echo "        Keep using the old credentials, or remove the"
-        echo "        ${PROJECT_NAME}_nautobot_firmware_db volume to re-bootstrap."
-    fi
 fi
 
 # ---------------------------------------------------------------------------

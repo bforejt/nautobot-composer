@@ -69,7 +69,7 @@ FILE="$TMP/small"
 
 remove
 docker build -q -t "$NAME" "$SRC" >/dev/null
-# A volume as Filebrowser leaves it: owned by uid 1000, not writable for nginx.
+# A volume as File Browser (removed) left it: owned by uid 1000, not writable for nginx.
 docker run --rm -v "$NAME:/srv" --entrypoint sh "$NAME" -c \
     'mkdir /srv/sub && echo old > /srv/existing.bin && echo old > /srv/sub/a.bin && chown -R 1000:1000 /srv'
 
@@ -132,6 +132,16 @@ report "partial uploads left" 0 "$(docker exec "$NAME" sh -c 'ls -A /srv/.incomi
 report "/srv owner and mode" "1000 775" "$(docker exec "$NAME" stat -c '%u %a' /srv)"
 report "token in the container log" 0 "$(docker logs "$NAME" 2>&1 | grep -c "$TOKEN" || true)"
 report "signature in the container log" 0 "$(docker logs "$NAME" 2>&1 | grep -cF "$(sign "$LATER" new.bin)" || true)"
+
+# The worker (uid 999, group 101) as in docker-compose.yml.
+worker_rm() { docker run --rm --user 999 --group-add 101 -v "$NAME:/firmware" --entrypoint rm "$NAME" -f "/firmware/$1" >/dev/null 2>&1; echo $?; }
+report "the worker can delete a File Browser file" 0 "$(worker_rm existing.bin)"
+
+echo "A volume nothing has used"
+remove; start "$TOKEN"; FILE="$TMP/small"
+report "/srv owner, group and mode" "0 101 775" "$(docker exec "$NAME" stat -c '%u %g %a' /srv)"
+put 201 "valid link" new.bin
+report "the worker can delete it" 0 "$(worker_rm new.bin)"
 
 echo
 if [[ "$FAILED" == 0 ]]; then echo "All checks passed."; else echo "Some checks FAILED."; exit 1; fi

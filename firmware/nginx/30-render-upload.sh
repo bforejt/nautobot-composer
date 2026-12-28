@@ -23,14 +23,12 @@ off() {
 
 rm -f "$OUT"
 
-# The Report and Remove Files Jobs (firmware/jobs) and nginx work next to
-# Filebrowser (owner, uid 1000) through the nginx group, with uploads on or
-# off.  On a volume nothing has used yet /srv belongs to root and Filebrowser
-# could not write to it: the chown can go when Filebrowser goes.  The folder
-# keeps the volume from being empty: Docker would reset the owner of an empty
-# one for the next new container.  This fails on a read-only mount; uploads
-# check it again below.
-if [ "$(stat -c %u /srv)" = 0 ]; then chown 1000 /srv 2>/dev/null; fi
+# nginx and the Report and Remove Files Jobs (firmware/jobs) write to /srv
+# through the nginx group, with uploads on or off.  The owner stays as it is:
+# root, or uid 1000 on a volume File Browser used.  The folder keeps the
+# volume from being empty: Docker would reset the owner of an empty one for
+# the next new container.  This fails on a read-only mount; uploads check it
+# again below.
 chgrp nginx /srv 2>/dev/null && chmod g+rwx /srv 2>/dev/null
 mkdir -p "$INCOMING" 2>/dev/null
 

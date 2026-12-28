@@ -1523,8 +1523,8 @@ if [[ "$UPGRADE" == true ]]; then
     echo "    4. start the rest of the stack and check the running version"
     echo "    If anything fails before step 3, the run is undone and the old version"
     echo "    is started again."
-    echo "    Not touched: GitLab (needs its own upgrade path and backup), the answer"
-    echo "    service (pinned by ANSWER_SERVICE_VERSION), the firmware Filebrowser"
+    echo "    Not touched: GitLab (needs its own upgrade path and backup) and the"
+    echo "    answer service (pinned by ANSWER_SERVICE_VERSION)"
     if [[ "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
         echo "    Free disk where the backup goes: $(( UP_FREE_KB / 1048576 )) GB"
         if (( UP_FREE_KB < 5 * 1048576 )); then
@@ -1904,12 +1904,6 @@ else
     API_TOKEN="$(generate_api_token)"
     echo "    API_TOKEN:          generated (${#API_TOKEN} chars)"
 
-    # Admin password for the optional firmware server's Filebrowser UI
-    # (the "firmware" Compose profile).  Generated up front so the add-on works
-    # without hand-editing; unused unless that compose file is included.
-    FIRMWARE_ADMIN_PASSWORD="$(generate_alphanum 24)"
-    echo "    FIRMWARE_ADMIN_PW:  generated (${#FIRMWARE_ADMIN_PASSWORD} chars)"
-
     # Default TACACS+ shared key for the optional tacacs add-on.  32 chars:
     # RFC 8907 §10.5.1 requires servers to support keys of at least that
     # length, and there is no reason to generate anything weaker.
@@ -2037,15 +2031,11 @@ NAPALM_TIMEOUT=30
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
-FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
-FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
 FIRMWARE_HTTP_LEGACY_PORT=9080
 FIRMWARE_SERVER_NAME=${FW_SERVER_NAME}
 FIRMWARE_ALLOWED_CIDRS=0.0.0.0/0
-FIRMWARE_ADMIN_USER=admin
-FIRMWARE_ADMIN_PASSWORD=${FIRMWARE_ADMIN_PASSWORD}
 
 # Device-facing base URL for firmware downloads — passed through this
 # env_file to the Nautobot Celery worker, where the nautobot-upgrades
@@ -2091,10 +2081,6 @@ EOF
     echo "  Username:   admin"
     echo "  Password:   ${SUPERUSER_PASSWORD}"
     echo "  API token:  ${API_TOKEN}"
-    echo ""
-    echo "  Firmware server UI admin (only if you enable the firmware add-on):"
-    echo "  Username:   ${FIRMWARE_ADMIN_USER:-admin}"
-    echo "  Password:   ${FIRMWARE_ADMIN_PASSWORD}"
     echo "  ========================================="
     echo ""
     echo "  Save these now — they are not stored elsewhere."
@@ -2139,13 +2125,9 @@ if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_NETWORK_SUBNET=' "$ENV_FILE"; t
     echo "        Applying to a RUNNING stack needs: docker compose down && docker compose up -d"
 fi
 
-# Backward-compat: older .env files predate the optional firmware server, and a
-# hand-created .env ("cp env.example .env") ships the block but with the admin
-# password commented out.  Handle both cases without duplicating the block or
-# reverting values the user may have customised.
+# Backward-compat: older .env files predate the optional firmware server.
 if [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE"; then
     # No firmware block present at all — append the whole thing.
-    FW_ADMIN_PW="$(generate_alphanum 24)"
     FW_BASE_URL="$(firmware_base_url_for_port 80)"
     FW_HTTPS_URL="$(firmware_https_url_for_port 9443)"
     if [[ -n "$FIRMWARE_URL_HOST" ]]; then
@@ -2162,15 +2144,11 @@ if [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE"; the
 # See env.example for documentation on each variable.
 # ---------------------------------------------------------------------------
 FIRMWARE_BIND_ADDRESS=0.0.0.0
-FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1
-FIRMWARE_FILEBROWSER_PORT=8088
 FIRMWARE_HTTPS_PORT=9443
 FIRMWARE_HTTP_PORT=80
 FIRMWARE_HTTP_LEGACY_PORT=9080
 FIRMWARE_SERVER_NAME=${FW_SERVER_NAME}
 FIRMWARE_ALLOWED_CIDRS=0.0.0.0/0
-FIRMWARE_ADMIN_USER=admin
-FIRMWARE_ADMIN_PASSWORD=${FW_ADMIN_PW}
 
 # Device-facing base URL for firmware downloads — passed through this
 # env_file to the Nautobot Celery worker, where the nautobot-upgrades
@@ -2181,16 +2159,8 @@ FIRMWARE_ADMIN_PASSWORD=${FW_ADMIN_PW}
 FIRMWARE_BASE_URL=${FW_BASE_URL}
 FIRMWARE_BASE_URL_HTTPS=${FW_HTTPS_URL}
 EOF
-    echo "  .env: firmware-server block appended (admin password generated)"
-    echo "        Firmware UI admin password: ${FW_ADMIN_PW}  (user: see FIRMWARE_ADMIN_USER)"
+    echo "  .env: firmware-server block appended"
     echo "        FIRMWARE_BASE_URL: ${FW_BASE_URL:-<empty — set manually or re-run with --firmware-url>}"
-elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^FIRMWARE_ADMIN_PASSWORD=' "$ENV_FILE"; then
-    # Firmware block exists but the admin password is still unset/commented —
-    # add just the active password line.
-    FW_ADMIN_PW="$(generate_alphanum 24)"
-    printf '\nFIRMWARE_ADMIN_PASSWORD=%s\n' "$FW_ADMIN_PW" >> "$ENV_FILE"
-    echo "  .env: FIRMWARE_ADMIN_PASSWORD generated and appended"
-    echo "        Firmware UI admin password: ${FW_ADMIN_PW}  (user: see FIRMWARE_ADMIN_USER)"
 fi
 
 # Redis/Valkey password: .env files from before it was generated have it
@@ -2217,17 +2187,6 @@ if [[ -f "$ENV_FILE" && -z "$(env_value NAUTOBOT_REDIS_PASSWORD)" \
     fi
 fi
 
-# Older .env files have no FIRMWARE_ADMIN_BIND_ADDRESS, and Compose's
-# default is localhost: say so, rather than let the UI vanish silently.
-if [[ -f "$ENV_FILE" ]] && grep -qE '^FIRMWARE_BIND_ADDRESS=' "$ENV_FILE" \
-        && ! grep -qE '^FIRMWARE_ADMIN_BIND_ADDRESS=' "$ENV_FILE"; then
-    printf '\n# Filebrowser admin UI (plain HTTP): localhost only by default.\nFIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1\n' >> "$ENV_FILE"
-    echo "  .env: FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 added: the firmware admin UI (port"
-    echo "        $(env_value FIRMWARE_FILEBROWSER_PORT)) now listens on this host only.  Use an SSH tunnel"
-    echo "        (ssh -L 8088:localhost:8088 <host>), or set a management IP there."
-    MIGRATION_NOTES+=("Firmware admin UI now listens on this host only (FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1); use an SSH tunnel.")
-fi
-
 # Older .env files have no NAUTOBOT_METRICS_AUTHENTICATED; /metrics now
 # needs a login or API token by default.  Write it down and say so.
 if [[ -f "$ENV_FILE" ]] && ! grep -qE '^NAUTOBOT_METRICS_AUTHENTICATED=' "$ENV_FILE"; then
@@ -2239,7 +2198,7 @@ fi
 
 # Backward-compat: older .env files predate the optional TACACS+ add-on, and a
 # hand-created .env ("cp env.example .env") ships the block with the default
-# key commented out.  Same two-tier pattern as the firmware block above.
+# key commented out.
 if [[ -f "$ENV_FILE" ]] && ! grep -qE '^TACACS_OPEN_DEFAULT=' "$ENV_FILE"; then
     # No tacacs block at all — append the whole thing with a generated key.
     TACACS_KEY="$(generate_alphanum 32)"
@@ -2542,6 +2501,32 @@ if [[ -f "$ENV_FILE" && ",${NEW_PROFILES}," == *,firmware,* && -z "$(env_value F
     fi
     echo "  .env: FIRMWARE_UPLOAD_TOKEN generated (${#FW_UPLOAD_TOKEN} chars)"
 fi
+
+# File Browser is no longer in docker-compose.yml, so Compose would leave an
+# older install's container running, also after a reboot.  Remove the one of
+# this checkout (another clone may share the project name); no volume is touched.
+while IFS= read -r cid; do
+    [[ -n "$cid" ]] || continue
+    fb_dir="$(docker inspect "$cid" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)"
+    if [[ "$fb_dir" != "$SCRIPT_DIR" && "$fb_dir" != "$(cd "$SCRIPT_DIR" && pwd -P)" ]]; then
+        MIGRATION_NOTES+=("File Browser is still running for the copy of this project in '${fb_dir}'.  Run setup.sh there to remove it.")
+        continue
+    fi
+    if ! docker rm -f "$cid" >/dev/null; then
+        MIGRATION_NOTES+=("WARNING: File Browser is no longer part of this project, but its container could not be removed.  Run: docker rm -f nautobot-firmware-filebrowser")
+        continue
+    fi
+    echo "  File Browser (the firmware web UI) is no longer part of this project: its"
+    echo "        container is removed.  Your firmware files are untouched."
+    MIGRATION_NOTES+=("File Browser is removed.  Use the Jobs 'Firmware: Upload Link', 'Firmware: Report' and 'Firmware: Remove Files' (enable them under Jobs).  Its login database is still there; delete it with: docker volume rm ${PROJECT_NAME}_nautobot_firmware_db")
+    FB_TOKEN="$(env_value FIRMWARE_UPLOAD_TOKEN)"
+    if [[ ! "$FB_TOKEN" =~ ^[A-Za-z0-9]{32,128}$ ]]; then
+        MIGRATION_NOTES+=("WARNING: firmware uploads are off, and File Browser was the other way to upload.  To turn them on, empty FIRMWARE_UPLOAD_TOKEN in .env and run './setup.sh --with-firmware --build --start'.")
+    elif [[ "$DO_BUILD" != true ]]; then
+        MIGRATION_NOTES+=("Firmware upload links need a current firmware-download image.  If 'docker logs nautobot-firmware-download' does not say 'upload link ON', run './setup.sh --build --start'.")
+    fi
+done < <(docker ps -aq --filter "label=com.docker.compose.project=${PROJECT_NAME}" \
+    --filter "label=com.docker.compose.service=firmware-filebrowser" 2>/dev/null || true)
 
 # GitLab: compose runs GITLAB_VERSION, or 'latest' when unset (as it always
 # did).  GitLab can't skip required upgrade stops or go back, so pin the

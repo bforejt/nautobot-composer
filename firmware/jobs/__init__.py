@@ -111,7 +111,8 @@ class FirmwareUploadLink(Job):
 
 # --- Report and Remove Files: these work on the firmware volume itself --------
 STORE = "/firmware"  # docker-compose.yml: read-only in nautobot (for the form), writable in celery_worker
-OURS = (101, 1000)  # file owners: nginx (upload link) and Filebrowser.  Any other is another service's file
+# File owners: nginx (upload link), and File Browser on installs that had it.  Any other is another service's file.
+OURS = (101, 1000)
 HASHES = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512")  # Nautobot's names that hashlib knows too
 
 

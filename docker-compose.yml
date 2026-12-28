@@ -348,87 +348,24 @@ services:
     restart: unless-stopped
 
   # --------------------------------------------------------------------------
-  # Firmware Server — Filebrowser UI (authenticated management)  [profile: firmware]
+  # Firmware Server — nginx device-download endpoint  [profile: firmware]
   # --------------------------------------------------------------------------
   # Opt-in via the "firmware" profile — does NOT start by default.  Enable with:
   #   docker compose --profile firmware up -d
-  # Hosts network-device firmware images: this authenticated Filebrowser UI for
-  # engineers, plus the firmware-download endpoint below for devices,
-  # sharing ONE volume (nautobot_firmware).  Nautobot itself is not modified —
-  # the device-download URL is what you store in Nautobot's
-  # dcim.SoftwareImageFile.download_url (or register via the
-  # "Register IOS-XE Image" job).  Tunables live in .env (FIRMWARE_*; see
-  # env.example); config files are under ./firmware/.
-  # Note: FIRMWARE_BASE_URL in .env is not consumed by these two services —
-  # it rides the shared env_file into the Nautobot containers, where the
-  # Celery worker's Register Image job uses it to build device download URLs.
-  firmware-filebrowser:
-    <<: *default-logging
-    image: filebrowser/filebrowser:v2.63.17
-    container_name: nautobot-firmware-filebrowser
-    profiles:
-      - firmware
-    # Bootstrap the admin user from env on first run only (the DB is created
-    # once and persisted in nautobot_firmware_db).  Credentials NEVER appear in
-    # this file — they come from .env via the environment block below.
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        set -e
-        DB=/database/filebrowser.db
-        if [ ! -f "$$DB" ]; then
-          if [ "$${#FB_PASSWORD}" -lt 12 ]; then
-            echo "firmware: FIRMWARE_ADMIN_PASSWORD in .env must be at least 12 characters (setup.sh --with-firmware generates one)" >&2
-            exit 1
-          fi
-          echo "firmware: initialising Filebrowser database and admin user"
-          # Built under a temporary name and moved into place last, so a
-          # failed first run is retried in full instead of leaving a
-          # database without an admin user.
-          rm -f "$$DB.new"
-          /bin/filebrowser -d "$$DB.new" config init
-          # World-readable files/dirs (0644/0755) so the nginx
-          # download service (which runs as a different uid) can serve them.
-          # Firmware images are public artefacts pulled unauthenticated by
-          # devices, so this is intentional, not a leak.
-          /bin/filebrowser -d "$$DB.new" config set --auth.method=json --root /srv --fileMode 0o644 --dirMode 0o755
-          /bin/filebrowser -d "$$DB.new" users add "$$FB_USERNAME" "$$FB_PASSWORD" --perm.admin
-          mv "$$DB.new" "$$DB"
-        fi
-        exec /bin/filebrowser -d "$$DB" -r /srv -a 0.0.0.0 -p 80
-    environment:
-      FB_USERNAME: "${FIRMWARE_ADMIN_USER:-admin}"
-      # Not guarded with ${VAR:?}: that would break every compose command
-      # (down included) on a .env without it.  Checked above, on first start.
-      FB_PASSWORD: "${FIRMWARE_ADMIN_PASSWORD:-}"
-    volumes:
-      - nautobot_firmware:/srv
-      - nautobot_firmware_db:/database
-    ports:
-      # Authenticated UI over plain HTTP: setup.sh writes
-      # FIRMWARE_ADMIN_BIND_ADDRESS=127.0.0.1 (use an SSH tunnel: ssh -L
-      # 8088:localhost:8088 <host>), or set a management-interface IP to
-      # reach it directly — the password then crosses that network
-      # unencrypted.  Unset (an .env from before it existed) keeps the old
-      # behaviour: the device-facing FIRMWARE_BIND_ADDRESS.
-      - "${FIRMWARE_ADMIN_BIND_ADDRESS:-${FIRMWARE_BIND_ADDRESS:-0.0.0.0}}:${FIRMWARE_FILEBROWSER_PORT:-8088}:80"
-    healthcheck:
-      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 20s
-    restart: unless-stopped
-
-  # --------------------------------------------------------------------------
-  # Firmware Server — nginx device-download endpoint  [profile: firmware]
-  # --------------------------------------------------------------------------
-  # Serves the SAME files read-only, unauthenticated but network-restricted, at
-  # stable device URLs:  https://<host>:<FIRMWARE_HTTPS_PORT>/images/<filename>
+  # Serves the firmware images on the nautobot_firmware volume read-only,
+  # unauthenticated but network-restricted, at stable device URLs:
+  #   https://<host>:<FIRMWARE_HTTPS_PORT>/images/<filename>
   # (directory listing off, application/octet-stream, GET/HEAD only, HTTP
   # fallback on FIRMWARE_HTTP_PORT).  With FIRMWARE_UPLOAD_TOKEN set it also
   # takes uploads at /upload/, over HTTPS and only with a link signed by the
   # "Firmware: Upload Link" Job (firmware/nginx/30-render-upload.sh).
+  # The device URL is what you store in Nautobot's
+  # dcim.SoftwareImageFile.download_url (or register via the
+  # "Register IOS-XE Image" job).  Tunables live in .env (FIRMWARE_*; see
+  # env.example); config files are under ./firmware/.
+  # Note: FIRMWARE_BASE_URL in .env is not consumed by this service — it
+  # rides the shared env_file into the Nautobot containers, where the Celery
+  # worker's Register Image job uses it to build device download URLs.
   firmware-download:
     <<: *default-logging
     # Small custom image: nginx:1.30-alpine + openssl + the first-run helper
@@ -453,8 +390,8 @@ services:
       # runtime vars ($host, $uri, ...) untouched.
       NGINX_ENVSUBST_FILTER: "^FIRMWARE_"
     volumes:
-      # The SAME files as the UI.  Writable for signed uploads only: the
-      # /images/ path devices use stays GET/HEAD in the nginx config.
+      # Writable for signed uploads only: the /images/ path devices use stays
+      # GET/HEAD in the nginx config.
       - nautobot_firmware:/srv
       # Server template — bind-mounted so nginx config can be tweaked without a
       # rebuild (rendered by the official entrypoint's envsubst at start).
@@ -786,12 +723,9 @@ volumes:
     external: true
   # Firmware server (profile: firmware).  Compose-managed (NOT external).  The
   # store is created on every install, because nautobot and celery_worker mount
-  # it (it stays empty without the firmware profile); the Filebrowser DB only
-  # with the profile.  They survive container restarts.
+  # it (it stays empty without the firmware profile).  It survives container
+  # restarts.
   nautobot_firmware:
-  # Filebrowser's own DB (users/settings), kept off the shared volume so it is
-  # never exposed by the download endpoint.
-  nautobot_firmware_db:
   # Answer service (profile: answer-service): one-time keys + install reports.
   nautobot_answer_data:
   # TACACS+ server (profile: tacacs): rendered last-good config + accounting logs.

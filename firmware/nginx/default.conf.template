@@ -41,8 +41,7 @@ server {
     sendfile_max_chunk 2m;
 
     # Defense-in-depth: never serve hidden/dot files (e.g. a stray .htpasswd or
-    # editor backup an engineer accidentally creates in /srv), even though the
-    # Filebrowser DB is deliberately kept on a separate volume.
+    # editor backup an engineer accidentally creates in /srv).
     location ~ /\. {
         deny all;
     }

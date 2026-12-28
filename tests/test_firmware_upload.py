@@ -299,7 +299,10 @@ class SameRulesEverywhereTest(unittest.TestCase):
             self.assertIn(rule, RENDER)
 
     def test_compose(self):
-        services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+        compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+        services = compose["services"]
+        self.assertNotIn("firmware-filebrowser", services)
+        self.assertNotIn("nautobot_firmware_db", compose["volumes"])
         mount = "./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro"
         for name in ("nautobot", "celery_worker", "celery_beat"):
             self.assertIn(mount, services[name]["volumes"], name)
