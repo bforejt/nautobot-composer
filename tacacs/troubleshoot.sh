@@ -6,23 +6,33 @@
 #                                         AD and the bind account
 #   ./tacacs/troubleshoot.sh USERNAME     also look up this user and its groups,
 #                                         and test its password if you enter it
+#   ./tacacs/troubleshoot.sh --manual     step by step: asks for the bind account
+#                                         and the user, tries what you type instead
+#                                         of what .env has, and says what to change
 #
 # Runs in the tacacs container as it is (no rebuild) and changes nothing.  It
 # stops at the first problem.  Passwords are never printed; names of servers,
 # users and groups are.
 #
 # AD counts a refused password toward its lockout limit: at most one try for
-# the bind account and one for USERNAME per run.
+# the bind account and one for USERNAME per run.  --manual makes one for each
+# password you enter, and asks before the next.
 # =============================================================================
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export DOCKER_CLI_HINTS=false
 
+MANUAL=false
 case "${1:-}" in
+    --manual) MANUAL=true ;;
     -*) sed -n '/^# troubleshoot.sh/,/^# ====/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 esac
 if [[ $# -gt 1 ]]; then
-    echo "Usage: ./tacacs/troubleshoot.sh [USERNAME]" >&2
+    echo "Usage: ./tacacs/troubleshoot.sh [USERNAME | --manual]" >&2
+    exit 1
+fi
+if [[ "$MANUAL" == true && ! ( -t 0 && -t 1 ) ]]; then
+    echo "--manual needs a terminal, also for its output: run it without a pipe or '>'." >&2
     exit 1
 fi
 
@@ -46,18 +56,19 @@ if [[ -n "$WANT" && "$WANT" != "$HAVE" ]]; then
 fi
 
 PASSWORD=""
-if [[ -n "${1:-}" && -t 0 ]]; then
+if [[ "$MANUAL" == false && -n "${1:-}" && -t 0 ]]; then
     IFS= read -r -s -p "AD password of $1 (Enter = don't test it): " PASSWORD
     echo ""
 fi
 
 IFS= read -r -d '' CHECK <<'PY' || true
-import contextlib, io, os, re, runpy, socket, ssl, subprocess, sys
+import contextlib, getpass, io, os, re, runpy, socket, ssl, subprocess, sys
 import ldap3
 from ldap3.utils.conv import escape_filter_chars
 
 user = sys.argv[1] if len(sys.argv) > 1 else ""
-password = sys.stdin.read()[:-1]
+manual = user == "--manual"
+password = "" if manual else sys.stdin.read()[:-1]
 env = {k: v.strip() for k, v in os.environ.items() if k.startswith("TACACS_AD_")}
 
 CODES = {
@@ -82,8 +93,14 @@ def stop(*text):
     show("PROBLEM", *text)
     sys.exit(1)
 
-# One line instead of a traceback.
-sys.excepthook = lambda kind, exc, _: show("PROBLEM", f"Unexpected error: {kind.__name__}: {exc}")
+def crash(kind, exc, _):
+    """One line instead of a traceback."""
+    if kind in (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
+    else:
+        show("PROBLEM", f"Unexpected error: {kind.__name__}: {exc}")
+
+sys.excepthook = crash
 
 def why(conn):
     """AD's reason for a refused bind, and its code."""
@@ -91,6 +108,9 @@ def why(conn):
     code = re.search(r"data ([0-9a-f]+)", text)
     code = code.group(1) if code else ""
     return CODES.get(code) or f"{conn.result.get('description')} {text}".strip(), code
+
+if manual and not sys.stdin.isatty():
+    stop("No terminal in the container, so what you type can't be hidden.")
 
 # -- settings -----------------------------------------------------------------
 urls = env.get("TACACS_AD_URLS", "").split()
@@ -113,9 +133,9 @@ if not urls:
     stop("TACACS_AD_URLS is empty, so no AD user can log in.")
 if not base:
     stop("TACACS_AD_BASE_DN is empty.  Example: DC=ad,DC=example,DC=com")
-if not bind_dn or not bind_pw:
+if not manual and (not bind_dn or not bind_pw):
     stop("TACACS_AD_BIND_DN or TACACS_AD_BIND_PASSWORD is empty.  AD doesn't answer searches without them.")
-if bind_pw != bind_pw.strip() or bind_pw[0] in "'\"" or bind_pw[-1] in "'\"":
+if bind_pw and (bind_pw != bind_pw.strip() or bind_pw[0] in "'\"" or bind_pw[-1] in "'\""):
     warn("TACACS_AD_BIND_PASSWORD starts or ends with a space or a quote.  Is that part of the password?")
 if not any(groups.values()):
     warn("TACACS_ADMIN_GROUP and TACACS_READONLY_GROUP are both empty, so no AD user gets access.")
@@ -204,12 +224,17 @@ if conn is None:
     stop("None of the servers in TACACS_AD_URLS can be used, see above.")
 
 # -- bind account -------------------------------------------------------------
+def fresh(name=None, secret=None):
+    """A new connection to the same server: AD closes one that waits while somebody types."""
+    new = ldap3.Connection(conn.server, name, secret, receive_timeout=10, auto_referrals=False)
+    new.open()
+    if not new.server.ssl and not new.start_tls():
+        raise RuntimeError(f"StartTLS refused: {new.result}")
+    return new
+
 root = ""
 with contextlib.suppress(Exception):
-    probe = ldap3.Connection(conn.server, auto_referrals=False, receive_timeout=10)
-    probe.open()
-    if not conn.server.ssl:
-        probe.start_tls()
+    probe = fresh()
     probe.search("", "(objectClass=*)", ldap3.BASE, attributes=["defaultNamingContext"])
     root = str(probe.entries[0].defaultNamingContext)
 domain = ".".join(re.findall(r"DC=([^,]+)", root, re.I)) or "ad.example.com"
@@ -218,16 +243,73 @@ forms = ("The name must have one of these forms:",
          f"  TACACS_AD_BIND_DN='CN=Full Name,OU=...,{root or 'DC=ad,DC=example,DC=com'}'",
          "In the second form CN is the name shown in AD, often not the login name.")
 
-if not re.search(r"[@\\=]", bind_dn):
+def ask_bind():
+    """Try what the user types until AD accepts it.  Returns the connection, name and password."""
+    print("\nStep 1: the bind account, which the server uses to look up users.\n\n"
+          f"Enter it as DOMAIN\\LOGINNAME, with the short domain name of the Windows sign-in, or as\n"
+          f"LOGINNAME@{domain}.  An e-mail address can differ from that.  The password is hidden\n"
+          "while you type.  AD counts each refused try toward the account's lockout limit.\n")
+    name, refused = bind_dn, 0
+    while True:
+        entered = input(f"Bind account{f' (Enter = {name})' if name else ''}: ").strip() or name
+        if not re.search(r"[@\\=]", entered):
+            warn("Enter DOMAIN\\LOGINNAME: AD refuses a login name alone.  Not tried.")
+            continue
+        name = entered
+        typed = getpass.getpass(f"Password{' (Enter = the one from .env)' if bind_pw else ''}: ") or bind_pw
+        if not typed:
+            continue
+        attempt = fresh(name, typed)
+        if attempt.bind():
+            return attempt, name, typed
+        refused += 1
+        reason, code = why(attempt)
+        show("REFUSED", f"{reason}{f' (code {code})' if code else ''}",
+             f"This password is {'the same as' if typed == bind_pw else 'NOT the same as'} the one from .env.")
+        if input(f"\nRefused {refused} time(s) in this run.  Try again? [y/N] ").strip().lower() not in ("y", "yes"):
+            stop("AD accepts none of these, also without .env.  Check with your AD admin:",
+                 "- Is it the password of the AD account?  A Windows Hello PIN isn't, and the Entra",
+                 "  password can be another one.",
+                 f"- Is the account in the domain of this server ({domain}), or one it trusts?",
+                 "- Is it locked, or was its password changed a moment ago?")
+
+def compare(name, typed):
+    """What .env must have instead, without showing the password.  True if anything differs."""
+    lines = []
+    if name != bind_dn:
+        quoted = name.replace("'", "\\'")
+        lines += ["The name is another one.  Set:", f"  TACACS_AD_BIND_DN='{quoted}'"]
+    if typed != bind_pw:
+        lines += [f"The password is another one: you typed {len(typed)} characters, the container has {len(bind_pw)}.",
+                  "Put it in single quotes:", "  TACACS_AD_BIND_PASSWORD='...'"]
+        if "'" in typed:
+            lines += ["  It has a single quote in it: write that as \\'"]
+        if typed.endswith("\\"):
+            lines += ["  It ends in a backslash, which doesn't work in .env: change the password in AD."]
+    if lines:
+        show("CHANGE", "in .env, unless it has this already:", *lines,
+             "Then apply it:  docker compose up -d --no-deps tacacs")
+    return bool(lines)
+
+changes = False
+if manual:
+    conn, name, typed = ask_bind()
+    ok(f"bind account: AD accepts {name}")
+    changes = compare(name, typed)
+    if not changes:
+        ok("That is the same name and password as in the container.")
+    bind_dn, bind_pw = name, typed
+elif not re.search(r"[@\\=]", bind_dn):
     stop(f"TACACS_AD_BIND_DN is only a login name ({bind_dn}), which AD refuses.  Not tried.", *forms)
-if not conn.bind():
+elif not conn.bind():
     reason, code = why(conn)
     more = ()
     if code in ("", "52e", "525"):
         more = (*forms, f"The password has {len(bind_pw)} characters here.  If that is wrong, put it in",
-                "single quotes in .env.")
+                "single quotes in .env.  To try other names and passwords:  ./tacacs/troubleshoot.sh --manual")
     stop(f"AD refuses the bind account: {reason}{f' (code {code})' if code else ''}.", *more)
-ok(f"bind account: AD accepts {bind_dn}")
+else:
+    ok(f"bind account: AD accepts {bind_dn}")
 
 # -- base DN ------------------------------------------------------------------
 try:
@@ -239,7 +321,11 @@ if not conn.entries:
          f"The domain's own is: {root}" if root else "")
 ok(f"base DN: {base}")
 
-if not user:
+if manual:
+    user = input("\nStep 2: a user.\n\nAD login name to check (Enter = stop here): ").strip()
+    if not user:
+        sys.exit(0)
+elif not user:
     print("\nNo problem up to here.  To check a user too: ./tacacs/troubleshoot.sh USERNAME")
     sys.exit(0)
 
@@ -257,7 +343,8 @@ if int(entry.userAccountControl.value or 0) & 2:
 
 # The groups as the server sees them: its own AD module, which also finds nested groups.
 answer = subprocess.run([sys.executable, "/usr/local/lib/mavis/mavis_tacplus_ldap.py"], capture_output=True, text=True,
-                        input=f"0 TACPLUS\n4 {user}\n49 INFO\n=\n")
+                        input=f"0 TACPLUS\n4 {user}\n49 INFO\n=\n",
+                        env={**os.environ, "LDAP_USER": bind_dn, "LDAP_PASSWD": bind_pw})
 fields = dict(line.split(" ", 1) for line in answer.stdout.splitlines() if " " in line)
 if fields.get("6") != "ACK":
     stop(f"The server's own lookup fails ({fields.get('6', 'no answer')}).", *answer.stderr.strip().splitlines()[-5:])
@@ -273,17 +360,26 @@ if not matching:
 ok(f"groups: the user is in {' and '.join(f'{groups[n]} ({n})' for n in matching)}")
 
 # -- the user's password ------------------------------------------------------
+if manual:
+    password = getpass.getpass(f"\nStep 3: the password of {user} (hidden, Enter = don't test it): ")
 if not password:
     print("\nNo problem up to here.  The user's password was not tested.")
     sys.exit(0)
-if not conn.rebind(user=entry.entry_dn, password=password):
+conn = fresh(entry.entry_dn, password)
+if not conn.bind():
     reason, code = why(conn)
     reason = "it is wrong" if code == "52e" else reason
     stop(f"AD refuses the user's password: {reason}{f' (code {code})' if code else ''}.")
 ok("password: AD accepts it")
+if changes:
+    print("\nThis user can log in once you have changed .env as shown above.")
+    sys.exit(0)
 print("\nAD logins work for this user.  If a device still refuses it, run the Job\n"
       "'TACACS+: Show Logs' in Nautobot and look under Refused connections.")
 PY
 
 # The password goes through stdin, so that it isn't in the process list.
+if [[ "$MANUAL" == true ]]; then
+    exec docker compose exec tacacs python3 -c "$CHECK" --manual
+fi
 printf '%s\n' "$PASSWORD" | docker compose exec -T tacacs python3 -c "$CHECK" ${1:+"$1"}

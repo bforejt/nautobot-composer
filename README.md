@@ -1361,6 +1361,8 @@ This checks the settings, the connection, the certificate, the bind account, the
 ./tacacs/troubleshoot.sh USERNAME
 ```
 
+If AD refuses the bind account, `./tacacs/troubleshoot.sh --manual` goes through it step by step: it asks for the name and password, tries them instead of those in `.env`, and says what to change there.
+
 It changes nothing and needs no rebuild. It never prints passwords, but does print names of servers, users and groups. AD counts a refused password toward its lockout limit.
 
 Or try to log in, then look for the cause just above that message:
