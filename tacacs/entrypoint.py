@@ -119,25 +119,33 @@ def ad_tls_kwargs():
 
 
 def configure_ad_urls(verify):
-    """With certificate validation on, accept only ldaps:// URLs.  Upstream
+    """Drop the URLs that ldap3 can't read: the module would crash on them.
+    With certificate validation on, accept only ldaps:// URLs.  Upstream
     now runs a mandatory StartTLS on ldap:// (LDAP_SKIP_STARTTLS=0), but the
     stack documents and probes ldaps:// only, so other URLs stay dropped from
     LDAP_HOSTS (fail closed), with a log line."""
+    import ldap3
     urls = os.environ.get("TACACS_AD_URLS", "").split()
     if not urls:
         return
-    if not verify:
-        if any(u.lower().startswith("ldap://") for u in urls):
-            log("WARNING: ldap:// URLs use StartTLS (certificate not checked); a DC without "
-                "TLS refuses every login — there is no cleartext LDAP")
-        return
-    keep = [u for u in urls if u.lower().startswith("ldaps://")]
+    keep = []
     for u in urls:
-        if u not in keep:
+        try:
+            ldap3.Server(u)
+        except Exception:
+            log(f"ERROR: TACACS_AD_URLS entry '{u}' can't be read and is IGNORED: write "
+                "ldaps://dc1.example.com:636, with a space (no comma) between two")
+            continue
+        if verify and not u.lower().startswith("ldaps://"):
             log(f"ERROR: TACACS_AD_URLS entry '{u}' is not ldaps:// and is IGNORED: only "
                 "ldaps:// is supported with certificate validation (use ldaps://)")
+            continue
+        keep.append(u)
+    if not verify and any(u.lower().startswith("ldap://") for u in keep):
+        log("WARNING: ldap:// URLs use StartTLS (certificate not checked); a DC without "
+            "TLS refuses every login — there is no cleartext LDAP")
     if not keep:
-        log("ERROR: no usable ldaps:// URL left; every AD login will fail")
+        log("ERROR: no usable URL left in TACACS_AD_URLS; every AD login will fail")
     # The module falls back to ldaps://localhost when LDAP_HOSTS is empty.
     os.environ["LDAP_HOSTS"] = " ".join(keep) if keep else "ldaps://127.0.0.1:1"
 
@@ -292,6 +300,13 @@ def main():
         log("WARNING: TACACS_OPEN_DEFAULT=true: a catch-all client accepts ANY source IP "
             "holding the default key. Needed only on Docker Desktop (NAT hides device "
             "IPs); on a native Linux engine set it to false and enable devices in Nautobot")
+
+    # The daemon, and the AD module through it, report only to syslog, for example
+    # why an AD lookup failed.  Print that to the container's log.
+    try:
+        subprocess.Popen(["syslogd", "-n", "-S", "-O", "-"])
+    except OSError as exc:  # logins matter more than their log
+        log(f"WARNING: no syslogd ({exc}); the daemon's messages are not shown here")
 
     daemon = subprocess.Popen([DAEMON, render.CURRENT_CFG])
     with open(PID_FILE, "w") as fh:

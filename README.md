@@ -1091,7 +1091,9 @@ Run **TACACS+: Show Logs**:
 | Nothing there, and nothing under **Logins** | The device doesn't reach the server: check routing, TCP port 49, and the server address on the device. |
 | The login works, but isn't under **Logins** | The device let you in with a *local* user. Give that user another name than the server's break-glass user, as in the example below, so that you can tell them apart. |
 
-The files themselves are in the container under `/var/lib/tac_plus-ng/log/` (`access`, `acct`, `conn`), one per day, in UTC. `docker compose logs tacacs` shows only the server's own messages.
+The files themselves are in the container under `/var/lib/tac_plus-ng/log/` (`access`, `acct`, `conn`), one per day, in UTC.
+
+`docker compose logs tacacs` shows the server's own messages, also why an AD lookup failed. They include user names as typed, so also a password that someone typed at the user name prompt.
 
 ### Configure (field)
 
@@ -1352,6 +1354,23 @@ docker compose up -d
 
 ### TACACS+: every AD login fails with "No answer from LDAP backend."
 
+Try to log in, then look for the cause just above that message:
+
+```bash
+docker compose logs --tail 50 tacacs
+```
+
+| Log says | Fix |
+|---|---|
+| `TACACS_AD_URLS entry '…' can't be read` | Write `ldaps://dc1.example.com:636`, with a space between two servers. |
+| `no active server available` | The container can't reach the domain controller: check the name, DNS and port 636. |
+| `invalidCredentials` after the DN of the bind account | Correct `TACACS_AD_BIND_DN` or `TACACS_AD_BIND_PASSWORD`. |
+| `CERTIFICATE_VERIFY_FAILED` | See the next section. |
+
+`result for user … is NFD` means that AD has no such user under `TACACS_AD_BASE_DN`; `denied by ACL`, that the user is in neither group.
+
+**On an image from before 2026-12-30** the cause isn't logged; rebuild it. An older one can also have the following bug.
+
 In the TACACS access log (`/var/lib/tac_plus-ng/log/access/<date>.log` inside the `tacacs` container), every user, valid or not, shows `login failed (backend error) [No answer from LDAP backend.]`, even though the directory is reachable over LDAPS.
 
 Cause: an upstream bug in `mavis_tacplus_ldap.py`, added in commit `cee4709` ("enable TCP keepalives", 2026-08-01) and still on master. The module calls `setsockopt()` on `conn.strategy.connection`. Under ldap3's sync strategy that's the ldap3 `Connection` object, not a socket. The resulting `AttributeError` is swallowed by a bare `except:` and reported as "No answer from LDAP backend."
@@ -1360,7 +1379,7 @@ Cause: an upstream bug in `mavis_tacplus_ldap.py`, added in commit `cee4709` ("e
 
 ### TACACS+: AD logins fail after enabling LDAPS validation
 
-A certificate problem shows up in the access log only as `No answer from LDAP backend.` (the MAVIS module hides the cause), so the entrypoint checks each `ldaps://` URL at container start and names the problem:
+A certificate problem shows up in the access log only as `No answer from LDAP backend.`, so the entrypoint checks each `ldaps://` URL at container start and names the problem:
 
 ```bash
 docker compose logs tacacs | grep 'AD TLS check'
