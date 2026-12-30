@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# =============================================================================
+# troubleshoot.sh — find out why AD logins fail on the TACACS+ server.
+#
+#   ./tacacs/troubleshoot.sh              check the settings, the connection to
+#                                         AD and the bind account
+#   ./tacacs/troubleshoot.sh USERNAME     also look up this user and its groups,
+#                                         and test its password if you enter it
+#
+# Runs in the tacacs container as it is (no rebuild) and changes nothing.  It
+# stops at the first problem.  Passwords are never printed; names of servers,
+# users and groups are.
+#
+# AD counts a refused password toward its lockout limit: at most one try for
+# the bind account and one for USERNAME per run.
+# =============================================================================
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export DOCKER_CLI_HINTS=false
+
+case "${1:-}" in
+    -*) sed -n '/^# troubleshoot.sh/,/^# ====/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+esac
+if [[ $# -gt 1 ]]; then
+    echo "Usage: ./tacacs/troubleshoot.sh [USERNAME]" >&2
+    exit 1
+fi
+
+CID="$(docker compose ps -q --status running tacacs)" || {
+    echo "PROBLEM  Docker Compose can't look for the tacacs container (see above)." >&2; exit 1; }
+if [[ -z "$CID" ]]; then
+    echo "PROBLEM  The tacacs container is not running."
+    echo "         Start it:  docker compose up -d --no-deps tacacs"
+    echo "         If it stops again:  docker compose logs --tail 30 tacacs"
+    exit 1
+fi
+
+# The container keeps the settings of the moment it was created.
+WANT="$(docker compose config --hash tacacs 2>/dev/null | awk '{print $NF}' || true)"
+HAVE="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$CID")"
+if [[ -n "$WANT" && "$WANT" != "$HAVE" ]]; then
+    echo "WARNING  .env or docker-compose.yml has changed since the container was created, so"
+    echo "         this checks the old settings.  Apply the new ones, then run this script again:"
+    echo "           docker compose up -d --no-deps tacacs"
+    echo ""
+fi
+
+PASSWORD=""
+if [[ -n "${1:-}" && -t 0 ]]; then
+    IFS= read -r -s -p "AD password of $1 (Enter = don't test it): " PASSWORD
+    echo ""
+fi
+
+IFS= read -r -d '' CHECK <<'PY' || true
+import contextlib, io, os, re, runpy, socket, ssl, subprocess, sys
+import ldap3
+from ldap3.utils.conv import escape_filter_chars
+
+user = sys.argv[1] if len(sys.argv) > 1 else ""
+password = sys.stdin.read()[:-1]
+env = {k: v.strip() for k, v in os.environ.items() if k.startswith("TACACS_AD_")}
+
+CODES = {
+    "525": "AD doesn't know this user name",
+    "52e": "wrong password, or a user name that AD doesn't know",
+    "530": "the account may not log on at this time",
+    "531": "the account may not log on from this computer ('Log On To' in AD)",
+    "532": "the password has expired",
+    "533": "the account is disabled",
+    "701": "the account has expired",
+    "773": "the password must be changed first",
+    "775": "the account is locked out",
+}
+
+def show(kind, text, *more):
+    print(f"{kind:<8} {text}", *(f"         {line}" for line in more), sep="\n", flush=True)
+
+def ok(*text): show("OK", *text)
+def warn(*text): show("WARNING", *text)
+
+def stop(*text):
+    show("PROBLEM", *text)
+    sys.exit(1)
+
+# One line instead of a traceback.
+sys.excepthook = lambda kind, exc, _: show("PROBLEM", f"Unexpected error: {kind.__name__}: {exc}")
+
+def why(conn):
+    """AD's reason for a refused bind, and its code."""
+    text = conn.result.get("message") or ""
+    code = re.search(r"data ([0-9a-f]+)", text)
+    code = code.group(1) if code else ""
+    return CODES.get(code) or f"{conn.result.get('description')} {text}".strip(), code
+
+# -- settings -----------------------------------------------------------------
+urls = env.get("TACACS_AD_URLS", "").split()
+base = os.environ.get("LDAP_BASE", "").strip()
+bind_dn = os.environ.get("LDAP_USER", "")
+bind_pw = os.environ.get("LDAP_PASSWD", "")
+groups = {name: os.environ.get(name, "").strip() for name in ("TACACS_ADMIN_GROUP", "TACACS_READONLY_GROUP")}
+
+print("Settings in the container")
+print(f"  TACACS_AD_URLS           {' '.join(urls) or '(empty)'}")
+print(f"  TACACS_AD_TLS_VERIFY     {env.get('TACACS_AD_TLS_VERIFY') or 'true'}")
+print(f"  TACACS_AD_BASE_DN        {base or '(empty)'}")
+print(f"  TACACS_AD_BIND_DN        {bind_dn or '(empty)'}")
+print(f"  TACACS_AD_BIND_PASSWORD  {len(bind_pw)} characters")
+for name, value in groups.items():
+    print(f"  {name:<24} {value or '(empty)'}")
+print(f"  TACACS_AD_GROUP_BASE_DN  {env.get('TACACS_AD_GROUP_BASE_DN') or '(empty)'}\n")
+
+if not urls:
+    stop("TACACS_AD_URLS is empty, so no AD user can log in.")
+if not base:
+    stop("TACACS_AD_BASE_DN is empty.  Example: DC=ad,DC=example,DC=com")
+if not bind_dn or not bind_pw:
+    stop("TACACS_AD_BIND_DN or TACACS_AD_BIND_PASSWORD is empty.  AD doesn't answer searches without them.")
+if bind_pw != bind_pw.strip() or bind_pw[0] in "'\"" or bind_pw[-1] in "'\"":
+    warn("TACACS_AD_BIND_PASSWORD starts or ends with a space or a quote.  Is that part of the password?")
+if not any(groups.values()):
+    warn("TACACS_ADMIN_GROUP and TACACS_READONLY_GROUP are both empty, so no AD user gets access.")
+
+# The server's own settings for the AD module: sets LDAP_HOSTS and TLS_OPTIONS.
+with contextlib.redirect_stdout(io.StringIO()):
+    tls = runpy.run_path("/usr/local/bin/tacacs-entrypoint.py")["configure_ad_tls"]()
+verify = tls is not None
+try:
+    tls = ldap3.Tls(**(tls or {"validate": ssl.CERT_NONE}))
+except Exception:
+    stop(f"TACACS_AD_CA_FILE={env.get('TACACS_AD_CA_FILE')} doesn't exist in the container.",
+         "The host's ./secrets/tacacs/ is /secrets/tacacs/ there.")
+
+# -- connection ---------------------------------------------------------------
+def certificate(host, port):
+    """Lines about the certificate the server shows.  Sends no credentials."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), 5) as sock, context.wrap_socket(sock) as wrapped:
+            der = wrapped.getpeercert(True)
+        text = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-subject", "-issuer", "-enddate",
+                               "-ext", "subjectAltName"], input=der, capture_output=True).stdout.decode()
+        return ["The certificate it shows:"] + ["  " + line.strip() for line in text.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+def connect(url):
+    """An open, encrypted connection, or None after a message."""
+    try:
+        server = ldap3.Server(url, tls=tls, connect_timeout=5, get_info=ldap3.NONE)
+    except Exception:
+        warn(f"{url}: can't be read.  Write ldaps://dc1.example.com:636, with a space (no comma)",
+             "between two servers.")
+        return None
+    if verify and not server.ssl:
+        warn(f"{url}: ignored, only ldaps:// works while TACACS_AD_TLS_VERIFY is on.")
+        return None
+    if "://" not in url:
+        warn(f"{url}: has no ldaps:// in front.")
+    try:
+        address = socket.getaddrinfo(server.host, server.port, type=socket.SOCK_STREAM)[0][4][0]
+    except OSError as exc:
+        warn(f"{url}: the name {server.host} has no address in DNS ({exc}).")
+        return None
+    try:
+        socket.create_connection((server.host, server.port), 5).close()
+    except OSError as exc:
+        warn(f"{url}: no connection to {address} port {server.port} ({exc}).",
+             "Check the address, routing and firewalls.")
+        return None
+    conn = ldap3.Connection(server, bind_dn, bind_pw, receive_timeout=10, auto_referrals=False)
+    try:
+        conn.open()
+        if not server.ssl and not conn.start_tls():
+            raise RuntimeError(f"StartTLS refused: {conn.result}")
+    except Exception as exc:
+        text = str(exc)
+        if "CERTIFICATE_VERIFY_FAILED" in text:
+            text = re.sub(r"^.*verify failed: | \(_ssl.*$", "", text).strip("()\"', ")
+            warn(f"{url}: the certificate is refused: {text}",
+                 *certificate(server.host, server.port),
+                 "If it isn't trusted, save the AD root CA (PEM) as ./secrets/tacacs/ad-ca.pem and run",
+                 "'docker compose restart tacacs'.  In a lab, TACACS_AD_TLS_VERIFY=false skips the check.")
+        elif "match any name" in text:
+            warn(f"{url}: the certificate is for another name.",
+                 *certificate(server.host, server.port),
+                 "Use a name from the certificate in TACACS_AD_URLS, or set TACACS_AD_TLS_NAME to it.")
+        elif "NO_CERTIFICATE" in text or "PEM" in text:
+            warn("The CA file is not a PEM certificate.  Windows often exports DER; convert it:",
+                 "openssl x509 -inform DER -in ca.cer -out ./secrets/tacacs/ad-ca.pem",
+                 "docker compose restart tacacs")
+        else:
+            warn(f"{url}: the port is open, but there is no TLS: {text}",
+                 "Has the domain controller a certificate for LDAPS?")
+        return None
+    ok(f"{url}: connected ({address}, {conn.socket.version()}, certificate {'checked' if verify else 'NOT checked'})")
+    return conn
+
+conn = None
+for url in urls:
+    found = connect(url)
+    conn = conn or found
+if conn is None:
+    stop("None of the servers in TACACS_AD_URLS can be used, see above.")
+
+# -- bind account -------------------------------------------------------------
+root = ""
+with contextlib.suppress(Exception):
+    probe = ldap3.Connection(conn.server, auto_referrals=False, receive_timeout=10)
+    probe.open()
+    if not conn.server.ssl:
+        probe.start_tls()
+    probe.search("", "(objectClass=*)", ldap3.BASE, attributes=["defaultNamingContext"])
+    root = str(probe.entries[0].defaultNamingContext)
+domain = ".".join(re.findall(r"DC=([^,]+)", root, re.I)) or "ad.example.com"
+forms = ("The name must have one of these forms:",
+         f"  TACACS_AD_BIND_DN='LOGINNAME@{domain}'      (the easiest)",
+         f"  TACACS_AD_BIND_DN='CN=Full Name,OU=...,{root or 'DC=ad,DC=example,DC=com'}'",
+         "In the second form CN is the name shown in AD, often not the login name.")
+
+if not re.search(r"[@\\=]", bind_dn):
+    stop(f"TACACS_AD_BIND_DN is only a login name ({bind_dn}), which AD refuses.  Not tried.", *forms)
+if not conn.bind():
+    reason, code = why(conn)
+    more = ()
+    if code in ("", "52e", "525"):
+        more = (*forms, f"The password has {len(bind_pw)} characters here.  If that is wrong, put it in",
+                "single quotes in .env.")
+    stop(f"AD refuses the bind account: {reason}{f' (code {code})' if code else ''}.", *more)
+ok(f"bind account: AD accepts {bind_dn}")
+
+# -- base DN ------------------------------------------------------------------
+try:
+    conn.search(base, "(objectClass=*)", ldap3.BASE, attributes=["objectClass"])
+except ldap3.core.exceptions.LDAPInvalidDnError:
+    stop(f"TACACS_AD_BASE_DN is not a DN: {base}", f"The domain's own is: {root or 'DC=ad,DC=example,DC=com'}")
+if not conn.entries:
+    stop(f"TACACS_AD_BASE_DN doesn't exist, or the bind account can't see it: {base}",
+         f"The domain's own is: {root}" if root else "")
+ok(f"base DN: {base}")
+
+if not user:
+    print("\nNo problem up to here.  To check a user too: ./tacacs/troubleshoot.sh USERNAME")
+    sys.exit(0)
+
+# -- user ---------------------------------------------------------------------
+if re.search(r"[@\\]", user):
+    warn(f"Users log in with the short name (sAMAccountName), so AD won't find '{user}'.")
+conn.search(base, f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))",
+            attributes=["userAccountControl", "memberOf"])
+if not conn.entries:
+    stop(f"AD has no user with the login name '{user}' under {base}.")
+entry = conn.entries[0]
+ok(f"user: {entry.entry_dn}")
+if int(entry.userAccountControl.value or 0) & 2:
+    stop("The user's account is disabled.")
+
+# The groups as the server sees them: its own AD module, which also finds nested groups.
+answer = subprocess.run([sys.executable, "/usr/local/lib/mavis/mavis_tacplus_ldap.py"], capture_output=True, text=True,
+                        input=f"0 TACPLUS\n4 {user}\n49 INFO\n=\n")
+fields = dict(line.split(" ", 1) for line in answer.stdout.splitlines() if " " in line)
+if fields.get("6") != "ACK":
+    stop(f"The server's own lookup fails ({fields.get('6', 'no answer')}).", *answer.stderr.strip().splitlines()[-5:])
+member = re.findall(r'"((?:[^"\\]|\\.)*)"', fields.get("47", ""))
+matching = [name for name, value in groups.items() if value and value in member]
+if not matching:
+    direct = [str(dn) for dn in entry.memberOf.values] if "memberOf" in entry else []
+    stop("The user is in neither TACACS_ADMIN_GROUP nor TACACS_READONLY_GROUP, so the login is refused.",
+         f"Groups the server sees: {', '.join(member) or 'none'}",
+         "Groups in AD (direct):", *(f"  {dn}" for dn in direct or ["none"]),
+         "The settings need the group's CN, with the same upper and lower case.  With",
+         "TACACS_AD_GROUP_BASE_DN set, the group must be directly in that container.")
+ok(f"groups: the user is in {' and '.join(f'{groups[n]} ({n})' for n in matching)}")
+
+# -- the user's password ------------------------------------------------------
+if not password:
+    print("\nNo problem up to here.  The user's password was not tested.")
+    sys.exit(0)
+if not conn.rebind(user=entry.entry_dn, password=password):
+    reason, code = why(conn)
+    reason = "it is wrong" if code == "52e" else reason
+    stop(f"AD refuses the user's password: {reason}{f' (code {code})' if code else ''}.")
+ok("password: AD accepts it")
+print("\nAD logins work for this user.  If a device still refuses it, run the Job\n"
+      "'TACACS+: Show Logs' in Nautobot and look under Refused connections.")
+PY
+
+# The password goes through stdin, so that it isn't in the process list.
+printf '%s\n' "$PASSWORD" | docker compose exec -T tacacs python3 -c "$CHECK" ${1:+"$1"}

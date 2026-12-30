@@ -135,7 +135,8 @@ nautobot-composer/
 │   ├── render.py             #   Nautobot -> tac_plus-ng config renderer (-P validate, SIGHUP)
 │   ├── entrypoint.py         #   supervises the daemon + render loop
 │   ├── jobs/                 #   Apply and Report, Show Logs Jobs (bind-mounted into the Jobs directory)
-│   └── healthcheck.py        #   TCP/49 liveness probe
+│   ├── healthcheck.py        #   TCP/49 liveness probe
+│   └── troubleshoot.sh       #   Finds out why AD logins fail (run it on the host)
 ├── Dockerfile                # Custom Nautobot image with Apps
 ├── requirements.txt          # Symlink → requirements-{major}.x.txt (set by setup.sh)
 ├── requirements-3.x.txt      # App pins for Nautobot 3.x
@@ -1354,7 +1355,15 @@ docker compose up -d
 
 ### TACACS+: every AD login fails with "No answer from LDAP backend."
 
-Try to log in, then look for the cause just above that message:
+This checks the settings, the connection, the certificate, the bind account, the user and its groups, one after the other, and says what is wrong:
+
+```bash
+./tacacs/troubleshoot.sh USERNAME
+```
+
+It changes nothing and needs no rebuild. It never prints passwords, but does print names of servers, users and groups. AD counts a refused password toward its lockout limit.
+
+Or try to log in, then look for the cause just above that message:
 
 ```bash
 docker compose logs --tail 50 tacacs
