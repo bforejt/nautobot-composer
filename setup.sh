@@ -2231,6 +2231,36 @@ elif [[ -f "$ENV_FILE" ]] && ! grep -qE '^TACACS_DEFAULT_KEY=' "$ENV_FILE"; then
     echo "  .env: TACACS_DEFAULT_KEY generated and appended (32 chars)"
 fi
 
+# The optional AD settings, commented out, for a new .env and for older ones.
+# Added one by one, so a line the user already has, set or commented, stays.
+TAC_AD_HINTS=""
+if ! grep -qE '^#?[[:space:]]*TACACS_AD_GROUP_BASE_DN=' "$ENV_FILE"; then
+    TAC_AD_HINTS+='
+# TACACS+: the container or OU that holds both AD groups.  Unset, a group with
+# the same name in any OU gives the same access.
+#TACACS_AD_GROUP_BASE_DN=CN=Users,DC=example,DC=com
+'
+fi
+if ! grep -qE '^#?[[:space:]]*TACACS_AD_TLS_VERIFY=' "$ENV_FILE"; then
+    TAC_AD_HINTS+='
+# TACACS+: false accepts any certificate from the domain controller (lab only:
+# someone in between could collect AD passwords).  Better: save the AD root CA
+# as ./secrets/tacacs/ad-ca.pem, which needs no setting.
+#TACACS_AD_TLS_VERIFY=true
+'
+fi
+if ! grep -qE '^#?[[:space:]]*TACACS_AD_TLS_NAME=' "$ENV_FILE"; then
+    TAC_AD_HINTS+='
+# TACACS+: the name in the domain controller certificate, if TACACS_AD_URLS
+# uses an IP address.
+#TACACS_AD_TLS_NAME=dc1.example.com
+'
+fi
+if [[ -n "$TAC_AD_HINTS" ]]; then
+    printf '%s' "$TAC_AD_HINTS" >> "$ENV_FILE"
+    echo "  .env: optional TACACS+ AD settings added, commented out (group location, certificate check)"
+fi
+
 # Backward-compat: older .env files predate Entra ID SSO.  Append each key
 # that is missing, one by one — never a whole block, which would put empty
 # duplicates after values the user already added by hand (the last
@@ -2500,6 +2530,14 @@ if [[ -f "$ENV_FILE" && ",${NEW_PROFILES}," == *,firmware,* && -z "$(env_value F
         fi
     fi
     echo "  .env: FIRMWARE_UPLOAD_TOKEN generated (${#FW_UPLOAD_TOKEN} chars)"
+fi
+
+# An install from before the TACACS+ Jobs has the server's volume, but not yet
+# the one for its logs.
+if [[ ",${NEW_PROFILES}," == *,tacacs,* ]] \
+    && docker volume inspect "${PROJECT_NAME}_nautobot_tacacs" >/dev/null 2>&1 \
+    && ! docker volume inspect "${PROJECT_NAME}_nautobot_tacacs_log" >/dev/null 2>&1; then
+    MIGRATION_NOTES+=("New Jobs 'TACACS+: Apply and Report' and 'TACACS+: Show Logs' manage the TACACS+ server from Nautobot.  They need a rebuilt tacacs image ('./setup.sh --build --start', unless this run does that); then see the README, Manage devices from Nautobot.  Tagged devices keep working as they are.")
 fi
 
 # File Browser is no longer in docker-compose.yml, so Compose would leave an
@@ -3317,22 +3355,23 @@ if [[ -d "$TEMPLATES_HOST_DIR" ]]; then
     fi
 fi
 
-# The same for ./firmware/jobs (the upload-link Job): if Nautobot can't read
-# it, the Job is just missing.
-FW_JOBS_HOST_DIR="${SCRIPT_DIR}/firmware/jobs"
-if [[ -d "$FW_JOBS_HOST_DIR" ]] && ! check_bind_dir_file_readable "$FW_JOBS_HOST_DIR" __init__.py; then
-    echo "  firmware/jobs/ — NOT readable by container user (UID ${NAUTOBOT_UID})"
-    echo "  Repairing: adding world-read (chmod -R o+rX) via helper container..."
-    docker run --rm -v "${FW_JOBS_HOST_DIR}:/check" "$HELPER_IMAGE" chmod -R o+rX /check || true
-    if check_bind_dir_file_readable "$FW_JOBS_HOST_DIR" __init__.py; then
-        echo "  Repaired — firmware/jobs/ is now readable."
-        MIGRATION_NOTES+=("firmware/jobs/ was not readable by Nautobot; now repaired.  Apply it with 'docker compose restart nautobot celery_worker celery_beat'.")
-    else
-        echo "  WARNING: firmware/jobs/ is still not readable as UID ${NAUTOBOT_UID}, so the" >&2
-        echo "           'Firmware: Upload Link' job will be missing.  Fix manually:" >&2
-        echo "             sudo chmod -R o+rX '${FW_JOBS_HOST_DIR}'" >&2
+# The same for the composer's own Jobs: if Nautobot can't read them, they are
+# just missing.
+for JOBS_DIR in firmware/jobs tacacs/jobs; do
+    if [[ -d "${SCRIPT_DIR}/${JOBS_DIR}" ]] && ! check_bind_dir_file_readable "${SCRIPT_DIR}/${JOBS_DIR}" __init__.py; then
+        echo "  ${JOBS_DIR}/ — NOT readable by container user (UID ${NAUTOBOT_UID})"
+        echo "  Repairing: adding world-read (chmod -R o+rX) via helper container..."
+        docker run --rm -v "${SCRIPT_DIR}/${JOBS_DIR}:/check" "$HELPER_IMAGE" chmod -R o+rX /check || true
+        if check_bind_dir_file_readable "${SCRIPT_DIR}/${JOBS_DIR}" __init__.py; then
+            echo "  Repaired — ${JOBS_DIR}/ is now readable."
+            MIGRATION_NOTES+=("${JOBS_DIR}/ was not readable by Nautobot; now repaired.  Apply it with 'docker compose restart nautobot celery_worker celery_beat'.")
+        else
+            echo "  WARNING: ${JOBS_DIR}/ is still not readable as UID ${NAUTOBOT_UID}, so its" >&2
+            echo "           Jobs will be missing in Nautobot.  Fix manually:" >&2
+            echo "             sudo chmod -R o+rX '${SCRIPT_DIR}/${JOBS_DIR}'" >&2
+        fi
     fi
-fi
+done
 
 echo ""
 echo "Setup complete."

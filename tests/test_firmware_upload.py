@@ -313,7 +313,12 @@ class SameRulesEverywhereTest(unittest.TestCase):
         self.assertEqual(services["nautobot"]["volumes"], [*shared, "nautobot_firmware:/firmware:ro"])
         self.assertCountEqual(
             services["celery_worker"]["volumes"],
-            [*shared, "./secrets/nodes:/opt/nautobot/secrets/nodes", "nautobot_firmware:/firmware"],
+            [
+                *shared,
+                "./secrets/nodes:/opt/nautobot/secrets/nodes",
+                "nautobot_firmware:/firmware",
+                "nautobot_tacacs_log:/tacacs",
+            ],
         )
         self.assertEqual(services["celery_worker"]["group_add"], ["101"])
 

@@ -134,6 +134,7 @@ nautobot-composer/
 │   ├── Dockerfile            #   tac_plus-ng built from a pinned commit + AD/MAVIS backend
 │   ├── render.py             #   Nautobot -> tac_plus-ng config renderer (-P validate, SIGHUP)
 │   ├── entrypoint.py         #   supervises the daemon + render loop
+│   ├── jobs/                 #   Apply and Report, Show Logs Jobs (bind-mounted into the Jobs directory)
 │   └── healthcheck.py        #   TCP/49 liveness probe
 ├── Dockerfile                # Custom Nautobot image with Apps
 ├── requirements.txt          # Symlink → requirements-{major}.x.txt (set by setup.sh)
@@ -565,7 +566,8 @@ Fresh installations via `./setup.sh` on a new host are unaffected — they just 
 | `gitlab_logs` | `/var/log/gitlab` | GitLab logs (opt-in) |
 | `gitlab_data` | `/var/opt/gitlab` | GitLab repositories and data (opt-in) |
 | `nautobot_firmware` | `/srv`, and `/firmware` in the web (read-only) and worker containers | Firmware images — shared by the nginx endpoint (downloads, and uploads by signed link) and the firmware jobs. Created on every install; empty without the firmware server |
-| `nautobot_tacacs` | `/var/lib/tac_plus-ng` | TACACS+ rendered last-good config + accounting logs. Opt-in |
+| `nautobot_tacacs` | `/var/lib/tac_plus-ng` | TACACS+ rendered last-good config and device list, with the keys. Opt-in |
+| `nautobot_tacacs_log` | `/var/lib/tac_plus-ng/log`, and `/tacacs` in the worker container | TACACS+ logs, and the exchange with the TACACS+ jobs. Created on every install; empty without the TACACS+ server |
 
 ## Networking
 
@@ -610,7 +612,7 @@ docker compose restart nautobot celery_worker celery_beat
 
 Then, in the Nautobot UI, go to **Jobs → Jobs**, click **Refresh** if needed, and enable the job. See [`jobs/README.md`](jobs/README.md) for a minimal example.
 
-`jobs/composer_firmware/` is an empty directory Docker creates as the mount point for the composer's own firmware job (`firmware/jobs/`). Leave it there; git does not track it.
+`jobs/composer_firmware/` and `jobs/composer_tacacs/` are empty directories Docker creates as the mount points for the composer's own jobs (`firmware/jobs/`, `tacacs/jobs/`). Leave them there; git does not track them.
 
 ## Secrets Management
 
@@ -1020,7 +1022,7 @@ workflow: its `docs/baremetal-install.md` "media forge" section.
 Device AAA (authentication, authorization, accounting) for Cisco and other network gear, gated behind the `tacacs` Compose profile (off by default, like the other add-ons). It runs [**tac_plus-ng**](https://github.com/tacplus-ng/event-driven-servers) (RFC 8907, TCP/49) with two data sources wired to systems you already run:
 
 - **Users → Active Directory.** The daemon uses tac_plus-ng's own Python MAVIS/LDAP backend, which **binds to your DC as the logging-in user** — so AD password policy, lockout, and expiry are enforced by AD, not copied anywhere — and maps the user's (nested) `memberOf` groups to privilege profiles.
-- **Devices → Nautobot.** Devices carrying a Nautobot tag become TACACS+ clients, keyed by their primary IPv4. An in-container **render loop** turns Nautobot's device inventory (plus per-device keys from the Secrets framework) into the daemon's config, validates it with `tac_plus-ng -P`, and reloads on change via `SIGHUP`.
+- **Devices → Nautobot.** You turn TACACS+ on for a device, and pick its key, on the device's page in Nautobot; a Job then gives the server the list (see [Manage devices from Nautobot](#manage-devices-from-nautobot)). The server recognizes a device by its primary IPv4. A renderer in the container turns the list into the daemon's config, validates it with `tac_plus-ng -P`, and reloads on change via `SIGHUP`.
 
 > _This product includes software developed by Marc Huber (Marc.Huber@web.de)._ tac_plus-ng is built from a pinned commit in [`tacacs/Dockerfile`](tacacs/Dockerfile) under a BSD-style license with an acknowledgment clause; this notice satisfies it.
 
@@ -1030,7 +1032,7 @@ Nautobot is the single **authoring surface** for the slow-moving data (which dev
 
 | Failure | Behavior |
 |---|---|
-| **Nautobot unreachable** | Render loop keeps the **last-good** config serving. Device logins are unaffected — your source of truth is never in the login path. |
+| **Nautobot unreachable** | The server keeps the last device list and its keys. Device logins are unaffected — your source of truth is never in the login path. The server never waits for Nautobot to start; after its own start it asks every 15 seconds until Nautobot answers. |
 | **Active Directory unreachable** | MAVIS answers within about a second, and the rendered `authentication fallback = deny` turns that into a TACACS **ERROR** for interactive (ASCII) logins, so IOS-style method lists fall through to `local` (ship the lockout-safe config below). PAP requests get **FAIL** instead (hardcoded upstream), so PAP-only clients can't fall back; the server-side break-glass user still works for them. |
 | **AD *and* Nautobot both down** | The server-side **break-glass** local admin (below) still authenticates against a local crypt hash — AD is never consulted for it — so you keep a priv-15 login even in a total-outage without relying on each device's own `local` fallback. |
 | **Bad/invalid render** | `tac_plus-ng -P` rejects the candidate; the daemon never loads a broken config. |
@@ -1043,10 +1045,53 @@ Authorization is **login + privilege level only** for now (priv-15 admin / priv-
 ```bash
 ./setup.sh --with-tacacs        # enables the profile; generates TACACS_DEFAULT_KEY (32 chars)
                                 # and a break-glass local admin (password printed once — save it)
-docker compose up -d --build    # or: docker compose --profile tacacs up -d --build
+docker compose up -d --build
 ```
 
 Out of the box the container is **healthy but inert** — it serves the seed config until you fill in the field values below. That's deliberate: it's safe to stand up before it's configured.
+
+### Manage devices from Nautobot
+
+Set up once:
+
+1. **Custom fields** (Extensibility → Custom Fields), both for the content type `dcim | device`. The **key** must be exactly this; check it before you save.
+
+   | Label | Key | Type |
+   |---|---|---|
+   | TACACS+ enabled | `tacacs_enabled` | Boolean |
+   | TACACS+ secret | `tacacs_secret` | Select |
+
+2. **Keys.** Make one, and a Secret for it: provider *Text File*, path `/opt/nautobot/secrets/tacacs-key-1` (any other provider works too).
+
+   ```bash
+   openssl rand -hex 16 | ./add-secret.sh tacacs-key-1
+   ```
+
+3. **Choices.** Add one choice to `tacacs_secret` for each Secret, spelled exactly like the Secret's name. If you rename the Secret, rename the choice too.
+4. **Jobs.** Enable **TACACS+: Apply and Report** and **TACACS+: Show Logs** under Jobs.
+
+For each device: give it a primary IPv4 (the address its TACACS+ traffic comes from), set *TACACS+ enabled* to Yes, choose its *TACACS+ secret*, and run **TACACS+: Apply and Report**. It reports for every device whether the server accepts it and, if not, why. The bulk edit of the device list has both fields.
+
+- **Nothing changes on the server until the Job runs**, also when you disable, re-address or delete a device or change a Secret's value. Run it after your changes, or schedule it.
+- **Changing a key:** choose another Secret, or change the Secret's value, then run the Job and change the key on the device. In between, the device can't use TACACS+ and falls back to its local login.
+- **If a Secret can't be read**, the Job reports it and the server keeps the last key it had for that device. Without one, the device isn't served, unless it still has the older tag (below).
+- **Permissions:** whoever may edit devices decides which ones can use the server. Show Logs writes user names and commands into its Job Result, which stays in Nautobot until you delete it, readable by everyone who may view job results. Commands can include keys and passwords that someone typed in configuration mode.
+- **Docker Desktop** hides the devices' addresses from the server. There every device needs `TACACS_DEFAULT_KEY`, and the choices above have no effect.
+
+The older way still works: devices with the tag `tacacs` are served with the key in `./secrets/tacacs/<device-name>.key`, or else `TACACS_DEFAULT_KEY`. The server looks for them every 5 minutes. A device that has both uses its Secret.
+
+### A device can't log in, or the log is empty
+
+Run **TACACS+: Show Logs**:
+
+| You see | Cause |
+|---|---|
+| **Refused connections**: no device with this address | The device isn't enabled, the Job hasn't run since, or its TACACS+ traffic comes from another address than its primary IPv4. Set `ip tacacs source-interface` on the device, or correct the primary IPv4. |
+| **Refused connections**: the key is not the one the server has | The key on the device differs from its Secret. |
+| Nothing there, and nothing under **Logins** | The device doesn't reach the server: check routing, TCP port 49, and the server address on the device. |
+| The login works, but isn't under **Logins** | The device let you in with a *local* user. Give that user another name than the server's break-glass user, as in the example below, so that you can tell them apart. |
+
+The files themselves are in the container under `/var/lib/tac_plus-ng/log/` (`access`, `acct`, `conn`), one per day, in UTC. `docker compose logs tacacs` shows only the server's own messages.
 
 ### Configure (field)
 
@@ -1054,7 +1099,7 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 
 | Variable | What it does |
 |---|---|
-| `TACACS_AD_URLS` | Space-separated LDAP URL(s) of your DCs (use `ldaps://` — the user's password transits this). Empty ⇒ AD disabled, nobody can log in. |
+| `TACACS_AD_URLS` | Space-separated LDAP URL(s) of your DCs (use `ldaps://` — the user's password transits this). Empty ⇒ AD disabled, only the break-glass user can log in. |
 | `TACACS_AD_BASE_DN` / `TACACS_AD_BIND_DN` / `TACACS_AD_BIND_PASSWORD` | Search base and (optional) service-account bind for user/group lookups. |
 | `TACACS_AD_TLS_VERIFY` | LDAPS certificate validation, **on** by default (`false` turns it off; lab only, because the users' passwords cross this connection). |
 | `TACACS_AD_CA_FILE` | CA certificate the DC cert must chain to. Default: `./secrets/tacacs/ad-ca.pem` if it exists, else the system CA store. A file named here that doesn't exist makes every AD login fail (fail closed). |
@@ -1062,12 +1107,12 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_AD_TLS_NAME` | Name(s) the DC certificate carries (CN/SAN), space-separated. Needed when `TACACS_AD_URLS` uses IP addresses, since the certificate is matched against the URL host *or* one of these names. |
 | `TACACS_ADMIN_GROUP` / `TACACS_READONLY_GROUP` | AD group names mapped to priv-15 / priv-1. |
 | `TACACS_BREAKGLASS_USER` | Username of the server-side break-glass local admin (default `breakglass`; see below). Its password hash lives in `./secrets/tacacs/breakglass.hash`, **not** `.env`. |
-| `TACACS_NAUTOBOT_TOKEN` | Nautobot API token that activates the render loop (read-only access is enough). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ loop idle, static seed served. |
-| `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve. Tag a device, and it's rendered as a client on the next reconcile. |
-| `TACACS_DEFAULT_KEY` | Fallback shared key (32 chars, generated by setup.sh). Per-device keys override it — drop `./secrets/tacacs/<device-name>.key` (the file a Nautobot **Secret** of provider *text file* points at). |
-| `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only Nautobot-tagged devices (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
+| `TACACS_NAUTOBOT_TOKEN` | Nautobot API token for looking up tagged devices (read-only access is enough, but it must see all of them). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ tagged devices only change when **TACACS+: Apply and Report** runs. |
+| `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve the older way, without the custom fields. |
+| `TACACS_DEFAULT_KEY` | Shared key of the *tagged* devices without their own `./secrets/tacacs/<device-name>.key` (32 chars, generated by setup.sh). Never used for a device with `tacacs_enabled` and a Secret. |
+| `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only the devices from Nautobot (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
 
-Force an immediate reconcile instead of waiting for `TACACS_RENDER_INTERVAL`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot` (preview with `--dry-run`).
+Look up tagged devices now instead of waiting for `TACACS_RENDER_INTERVAL`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot` (preview with `--dry-run`).
 
 ### Break-glass local admin
 
@@ -1080,7 +1125,7 @@ A single **local** priv-15 account that authenticates on the server against a cr
   ./add-secret.sh --tacacs-breakglass    # hidden prompt; or pipe the password in
   ```
 
-  The new password replaces the old one within about 10 seconds, without a restart. If Nautobot is unreachable, the server keeps its last config and with it the **old** password; the script then says so, and the server picks up the new one when Nautobot is back.
+  The new password replaces the old one within about 10 seconds, without a restart. If the server can't take it over, the script says so and the **old** password stays valid.
 
 - **Disable it:** delete `./secrets/tacacs/breakglass.hash` and re-render — no hash file, no break-glass user.
 - **Security trade-off:** this is a *standing* credential, always accepted, not one that only unlocks when AD is down. That's the point (total-outage access), but treat the printed password like a root password: store it in your password manager, and it never leaves the server as anything but a one-way hash. It complements — doesn't replace — each device's own `local` fallback (below): this one lives on the TACACS+ server, so it's shared across every device instead of a separate secret per box.
@@ -1091,28 +1136,38 @@ Because a homelab AAA container *will* be down sometimes, method lists must fall
 
 ```
 aaa new-model
-username breakglass privilege 15 secret <strong-local-password>
+! Not the name of the server's break-glass user, so you can tell which one let you in:
+username local-fallback privilege 15 secret <strong-local-password>
 tacacs server LAB
  address ipv4 <docker-host-ip>
- key <TACACS_DEFAULT_KEY or the device's per-device key>
+ key <the value of the device's Secret>
 aaa group server tacacs+ TACGRP
  server name LAB
+ ! The interface with the device's primary IPv4 in Nautobot:
+ ip tacacs source-interface <interface>
+ ! Only with a management VRF:
+ ! ip vrf forwarding <vrf>
 ! 'local' engages only when the server ERRORs (unreachable), not on a reject:
 aaa authentication login default group TACGRP local
 aaa authentication login CONSOLE local
 aaa authorization exec default group TACGRP local
+! Sessions and commands, for 'TACACS+: Show Logs':
+aaa accounting exec default start-stop group TACGRP
+aaa accounting commands 1 default stop-only group TACGRP
+aaa accounting commands 15 default stop-only group TACGRP
 line con 0
  login authentication CONSOLE
 ```
 
-Validate from the device with `test aaa group tacacs+ <user> <pass> legacy` and watch the server with `show tacacs`.
+Validate from the device with `test aaa group TACGRP <user> <pass> legacy`, which never uses the local user, and then look for the login in **TACACS+: Show Logs**. `show tacacs` counts the connections.
 
 ### Notes & caveats
 
 - **TLS:** classic TACACS+ obfuscation is *not* encryption (RFC 8907 §10.1) — deploy on an isolated management network. TACACS+-over-TLS-1.3 (RFC 9887) exists and IOS-XE supports it from 17.18.1, but with early-field interop caveats; it's a later opt-in, not the default here.
-- **Deleting the device tag** (rather than untagging devices) makes Nautobot's GraphQL reject the query; the renderer treats that like an outage and **keeps the last-good config**. Untag devices to remove them cleanly; the tag going missing never blanks a working config.
-- **What to back up:** the `nautobot_tacacs` volume (rendered last-good config + accounting logs) and `./secrets/tacacs/` (per-device keys — associations are authored in Nautobot, but the key material lives only in these files).
-- **Reset:** `./reset.sh` removes the container, the `nautobot_tacacs` volume, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
+- **Deleting the device tag** (rather than untagging devices) removes all tagged devices from the server, except those with `tacacs_enabled` and a Secret.
+- **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, keys of tagged devices) and the Secrets' own files in `./secrets/`. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
+- **Updating from before the Jobs:** older log files stay in the `nautobot_tacacs` volume, where Show Logs doesn't see them. Tagged devices keep working.
+- **Reset:** `./reset.sh` removes the container, both volumes, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
 
 ## Entra ID SSO (Optional)
 

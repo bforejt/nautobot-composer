@@ -7,10 +7,14 @@ change, validated with `tac_plus-ng -P` before it can replace the last-good
 config, and never edited by hand.
 
 Data sources (all authored in Nautobot / the stack's .env):
-  * device inventory  — Nautobot GraphQL, devices carrying TACACS_DEVICE_TAG
-  * per-device PSK    — /secrets/tacacs/<device-name>.key (the file a Nautobot
-                        Secret object of provider "text file" points at); falls
-                        back to TACACS_DEFAULT_KEY when absent
+  * enabled devices   — custom field tacacs_enabled, with the key from the
+                        Secret in tacacs_secret; delivered by the Job "TACACS+:
+                        Apply and Report" (tacacs/jobs), since Nautobot's API
+                        never gives out secret values
+  * tagged devices    — devices carrying TACACS_DEVICE_TAG, from GraphQL and
+                        from the same Job; the key is
+                        /secrets/tacacs/<device-name>.key, else
+                        TACACS_DEFAULT_KEY
   * policy            — AD group names from env (TACACS_ADMIN_GROUP /
                         TACACS_READONLY_GROUP) mapped to priv-15 / priv-1
                         profiles in the rendered ruleset
@@ -20,10 +24,13 @@ Runs as a library for entrypoint.py, or standalone for field debugging:
     python3 render.py --dry-run          # print the rendered config, touch nothing
 """
 
+import fcntl
 import json
 import os
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +39,10 @@ import urllib.request
 STATE_DIR = "/var/lib/tac_plus-ng"
 CURRENT_CFG = os.path.join(STATE_DIR, "current.cfg")
 HEALTH_CREDS = os.path.join(STATE_DIR, "healthcheck.creds")
+INVENTORY = os.path.join(STATE_DIR, "inventory.json")  # holds keys: private volume, 0600
+LOG_DIR = os.path.join(STATE_DIR, "log")  # its own volume, shared with the Nautobot worker
+DELIVERY = os.path.join(LOG_DIR, "request", "devices.json")
+STATUS = os.path.join(LOG_DIR, "status.json")
 SECRETS_DIR = "/secrets/tacacs"
 TAC_PLUS_NG = "/usr/local/sbin/tac_plus-ng"
 MAVIS_LDAP = "/usr/local/lib/mavis/mavis_tacplus_ldap.py"
@@ -80,13 +91,18 @@ def valid_address(ip):
 
 # -- Nautobot inventory -------------------------------------------------------
 
+nautobot_answered = False  # since this process started (entrypoint.py retries quickly until then)
+_last_error = None
+
+
 def fetch_devices():
-    """Return [(name, ip), ...] for devices tagged TACACS_DEVICE_TAG.
+    """Return [{"id", "name", "address"}, ...] for devices tagged TACACS_DEVICE_TAG.
 
     Any error returns None (not []): the caller must treat 'Nautobot
-    unavailable' as 'keep serving the last-good config', never as 'the
-    device list is now empty'.
+    unavailable' as 'keep the last device list', never as 'the device list
+    is now empty'.
     """
+    global nautobot_answered, _last_error
     url = env("NAUTOBOT_URL", "http://nautobot:8080").rstrip("/") + "/api/graphql/"
     token = env("TACACS_NAUTOBOT_TOKEN")
     tag = env("TACACS_DEVICE_TAG", "tacacs")
@@ -125,22 +141,25 @@ def fetch_devices():
     # Any failure (URLError, http.client.HTTPException, bad JSON, ...) is an
     # outage, never an empty inventory.
     except Exception as exc:
-        log(f"Nautobot query failed ({exc}) — keeping last-good config")
+        if str(exc) != _last_error:  # once, not on every retry
+            log(f"Nautobot query failed ({exc}) — keeping the last device list, will retry")
+        _last_error = str(exc)
         return None
+    if _last_error:
+        log("Nautobot answers again")
+    nautobot_answered, _last_error = True, None
 
     data = payload.get("data") or {}
     if data.get("tags") == []:
         # Not an outage: the tag doesn't exist, so no device CAN be tagged and
-        # the true device list is empty.  Rendering keeps .env changes (AD,
-        # groups, policy) from silently never taking effect.  Logged every
-        # cycle until the tag exists.
-        log(f"ERROR: TACACS_DEVICE_TAG '{tag}' does not exist in Nautobot, so no device "
-            "can be served; rendering with NO devices. Create the tag (content type "
-            "dcim | device) and tag the devices.")
+        # the true list of tagged devices is empty.  Logged every cycle until
+        # the tag exists.
+        log(f"TACACS_DEVICE_TAG '{tag}' does not exist in Nautobot, so no device is served "
+            "by its tag (devices with the custom field tacacs_enabled don't need it)")
         return []
 
     if payload.get("errors"):
-        log(f"Nautobot GraphQL errors: {payload['errors']} — keeping last-good config")
+        log(f"Nautobot GraphQL errors: {payload['errors']} — keeping the last device list")
         return None
 
     devices = []
@@ -155,8 +174,109 @@ def fetch_devices():
         if not ip:
             log(f"device '{dev.get('name')}' has no primary IPv4 — skipped")
             continue
-        devices.append((dev["name"], ip))
-    return sorted(devices)
+        devices.append({"id": dev["id"], "name": dev["name"], "address": ip})
+    return devices
+
+
+# -- device lists -------------------------------------------------------------
+
+def load_inventory():
+    """{"tagged": [...], "enabled": [...]}: the last list from each source.
+
+    "tagged" is None until a first list has arrived.  Returns None if the file
+    is damaged.
+    """
+    try:
+        with open(INVENTORY) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {"tagged": None, "enabled": []}
+    except (OSError, ValueError) as exc:
+        log(f"ERROR: {INVENTORY} is unreadable ({type(exc).__name__}) — keeping the last "
+            "config; run the Job 'TACACS+: Apply and Report' to repair it")
+        return None
+
+
+def write_json(path, data, mode):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
+def remove(path):
+    """Delete whatever is at `path`; the worker can write to its directory."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def take_delivery():
+    """The file the Apply Job left, or None.  It holds keys, so it is deleted at once.
+
+    Every Job on the worker can write there: nothing in it is trusted.
+    """
+    taken = os.path.join(LOG_DIR, ".delivery")  # only root can write here
+    remove(taken)
+    try:
+        os.rename(DELIVERY, taken)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.lstat(taken).st_mode):  # nobody else can change it by now
+            raise ValueError
+        with open(taken) as fh:
+            delivery = json.loads(fh.read(8 * 2**20))
+        ok = isinstance(delivery["id"], int)
+        for source in ("tagged", "enabled"):
+            for dev in delivery[source]:
+                ok = ok and all(isinstance(dev[field], str) for field in ("id", "name", "address"))
+                ok = ok and valid_address(dev["address"])
+        for dev in delivery["enabled"]:
+            ok = ok and isinstance(dev["secret"], str) and (dev["key"] is None or valid_key(dev["key"]))
+        if not ok:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        log("the file from the Apply Job is not valid — ignored")
+        return None
+    finally:
+        remove(taken)
+    return delivery
+
+
+def valid_key(key):
+    return isinstance(key, str) and bool(re.fullmatch(r"[\x21-\x7e]{1,255}", key))
+
+
+def merge(inventory, delivery):
+    """The lists after a delivery.  An enabled device whose Secret gave no key keeps its last one."""
+    old = {dev["id"]: dev for dev in inventory["enabled"]}
+    enabled = []
+    for dev in delivery["enabled"]:
+        if dev["key"] is None and dev["id"] in old:
+            dev = {**dev, "key": old[dev["id"]]["key"], "secret": old[dev["id"]]["secret"]}
+        enabled.append(dev)
+    return {"tagged": delivery["tagged"], "enabled": enabled}
+
+
+def clients(inventory):
+    """[{"id", "name", "address", "key", "origin"}]: the devices to serve, each once.
+
+    An enabled device gets the key of its Secret and never another one.  Until
+    it had one, its tag, if it has that too, still counts.
+    """
+    found = [{**dev, "origin": f"secret {dev['secret']}"} for dev in inventory["enabled"] if dev["key"]]
+    enabled = {dev["id"] for dev in found}
+    for dev in inventory["tagged"] or []:
+        if dev["id"] not in enabled:
+            key, dedicated = device_key(dev["name"])
+            found.append({**dev, "key": key, "origin": "key file" if dedicated else "default key"})
+    return sorted(found, key=lambda dev: (dev["name"], dev["address"]))
 
 
 def device_key(name):
@@ -207,11 +327,12 @@ def healthcheck_password(persist=True):
 
 # -- rendering ----------------------------------------------------------------
 
-def build_config(devices, dry_run=False):
+def build_config(devices, dry_run=False, skipped=None):
     """Produce the full tac_plus-ng config text.
 
-    devices: [(name, ip)] or [] — the seed config is simply a render with an
-    empty inventory, so first boot and steady state share one code path.
+    devices: what clients() returns, or [] — the seed config is simply a render
+    with an empty inventory, so first boot and steady state share one code path.
+    skipped: a dict that gets {device id: reason} for devices left out.
     dry_run: when True, no side effects (the healthcheck creds file is not
     created) — the emitted text is for human inspection only.
     """
@@ -244,6 +365,7 @@ def build_config(devices, dry_run=False):
             "mapping it to readonly only (fail closed) — set two different groups")
         admin_group = ""
     health_pw = healthcheck_password(persist=not dry_run)
+    skipped = {} if skipped is None else skipped
 
     out = []
     out.append("# GENERATED by render.py — DO NOT EDIT.")
@@ -261,6 +383,11 @@ def build_config(devices, dry_run=False):
     # don't grow as single unbounded files; entrypoint.py prunes old buckets.
     out.append(f"    log acct {{ destination = {STATE_DIR}/log/acct/%Y-%m-%d.log }}")
     out.append(f"    log access {{ destination = {STATE_DIR}/log/access/%Y-%m-%d.log }}")
+    # Without this log a device with the wrong key, or with an address the
+    # server doesn't know, leaves no trace anywhere.
+    out.append(f"    log conn {{ destination = {STATE_DIR}/log/conn/%Y-%m-%d.log")
+    out.append('        connection format = "${accttype}${FS}${peer.address}${FS}${hint}" }')
+    out.append("    connection log = conn")
     out.append("    accounting log = acct")
     out.append("    access log = access")
     out.append("")
@@ -315,16 +442,20 @@ def build_config(devices, dry_run=False):
         reserved.add("world")
         addr_owner["0.0.0.0/0"] = "world"
     used_idents = set(reserved)
-    for name, ip in devices:
+    for dev in devices:
+        name, ip = dev["name"], dev["address"]
         if not valid_address(ip):
+            skipped[dev["id"]] = "its primary IPv4 is not an address"
             log(f"device '{safe_comment(name)}' has a non-IP address '{safe_comment(str(ip))}' — skipped")
             continue
         ident = safe_ident(name)
         if ident in reserved:
+            skipped[dev["id"]] = "the TACACS+ server reserves its name"
             log(f"device '{safe_comment(name)}' — skipped: '{ident}' is reserved for the "
                 "renderer's own device entry; rename the device in Nautobot")
             continue
         if ip in addr_owner:
+            skipped[dev["id"]] = f"address {ip} is already used by {addr_owner[ip]}"
             log(f"device '{safe_comment(name)}' — skipped: address {ip} is already used by "
                 f"'{addr_owner[ip]}'; fix the duplicate primary IPv4 in Nautobot")
             continue
@@ -336,14 +467,12 @@ def build_config(devices, dry_run=False):
             ident = f"{ident}-{n}"
         used_idents.add(ident)
         addr_owner[ip] = safe_comment(name)
-        key, dedicated = device_key(name)
-        origin = "per-device secret" if dedicated else "stack default key"
         # safe_comment strips control chars so a crafted name cannot break out
         # of this end-of-line '#' comment into live config.
-        out.append(f"    # {safe_comment(name)} ({origin})")
+        out.append(f"    # {safe_comment(name)} ({safe_comment(dev['origin'])})")
         out.append(f"    device {ident} {{")
         out.append(f"        address = {ip}")
-        out.append(f"        key = {cfg_quote(key)}")
+        out.append(f"        key = {cfg_quote(dev['key'])}")
         out.append("    }")
     out.append("")
 
@@ -498,25 +627,55 @@ def apply_config(cfg_text, daemon_pid=None):
     return True
 
 
-def render_once(daemon_pid=None):
-    """One render cycle.  Returns True if a valid config is in place."""
-    devices = fetch_devices()
-    if devices is None and env("TACACS_NAUTOBOT_TOKEN"):
-        # Nautobot unreachable: leave last-good alone if we have one.
-        if os.path.exists(CURRENT_CFG):
-            return True
-        devices = []  # first boot with Nautobot down — seed with empty inventory
-    elif devices is None:
-        devices = []  # renderer unconfigured — static/seed mode
-    else:
-        log(f"rendering for {len(devices)} device(s) from Nautobot")
-    return apply_config(build_config(devices), daemon_pid)
+def render_once(daemon_pid=None, delivery=None):
+    """One render cycle.  Returns True if a valid config is in place.
+
+    With a delivery from the Apply Job its lists count; otherwise Nautobot is
+    asked for the tagged devices.
+    """
+    # add-secret.sh and people run --oneshot next to the render loop.
+    with open(os.path.join(STATE_DIR, "render.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        inventory = load_inventory()
+        if inventory is None:
+            if not delivery and os.path.exists(CURRENT_CFG):
+                return True
+            inventory = {"tagged": None, "enabled": []}
+        if delivery:
+            new = merge(inventory, delivery)
+        else:
+            tagged = fetch_devices()
+            new = inventory if tagged is None else {**inventory, "tagged": tagged}
+            if new["tagged"] is None and env("TACACS_NAUTOBOT_TOKEN") and os.path.exists(CURRENT_CFG):
+                # Nautobot has not answered since the update to stored lists:
+                # the last config may hold devices that are not in them yet.
+                return True
+        skipped = {}
+        devices = clients(new)
+        ok = apply_config(build_config(devices, skipped=skipped), daemon_pid)
+        # Only a list that made a valid config is kept.
+        if ok and new != inventory:
+            write_json(INVENTORY, new, 0o600)
+            log(f"serving {len(devices) - len(skipped)} device(s)")
+        if delivery:
+            write_json(STATUS, {
+                "id": delivery["id"],
+                "ok": ok,
+                "open_default": env("TACACS_OPEN_DEFAULT", "false").lower() == "true",
+                # Never a key: `origin` names where it came from.
+                "served": {dev["id"]: dev["origin"] for dev in devices if dev["id"] not in skipped},
+                "skipped": skipped,
+            }, 0o644)
+        return ok
 
 
 if __name__ == "__main__":
     if "--dry-run" in sys.argv:
-        devices = fetch_devices() or []
-        sys.stdout.write(build_config(devices, dry_run=True))
+        lists = load_inventory() or {"tagged": None, "enabled": []}
+        fetched = fetch_devices()
+        if fetched is not None:
+            lists["tagged"] = fetched
+        sys.stdout.write(build_config(clients(lists), dry_run=True))
     elif "--oneshot" in sys.argv:
         pid = None
         try:

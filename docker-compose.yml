@@ -52,6 +52,9 @@ x-nautobot-volumes: &nautobot-volumes
     # register only with the firmware add-on set up in .env.  Docker leaves an
     # empty ./jobs/composer_firmware directory on the host as the mount point.
     - ./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro
+    # The same for the TACACS+ Jobs (tacacs/jobs; README: TACACS+ Server),
+    # which register only with the tacacs profile.
+    - ./tacacs/jobs:/opt/nautobot/jobs/composer_tacacs:ro
     # Bind-mount ./secrets for Nautobot's built-in "text file" secrets
     # provider: a Secret record pointing at /opt/nautobot/secrets/<name> is
     # read at ACCESS time (job run / UI check), so dropping a new file on
@@ -98,6 +101,7 @@ services:
       - nautobot_git:/opt/nautobot/git
       - ./jobs:/opt/nautobot/jobs
       - ./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro
+      - ./tacacs/jobs:/opt/nautobot/jobs/composer_tacacs:ro
       - ./secrets:/opt/nautobot/secrets:ro
       - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
       - ./templates:/opt/nautobot/templates:ro
@@ -139,7 +143,7 @@ services:
     <<: [*nautobot-build, *nautobot-env, *nautobot-depends, *nautobot-volumes, *default-logging]
     container_name: nautobot-celery-worker
     command: nautobot-server celery worker --loglevel INFO --events
-    # The shared Nautobot volume list (x-nautobot-volumes) plus TWO scoped
+    # The shared Nautobot volume list (x-nautobot-volumes) plus THREE scoped
     # read-write mounts:
     #   * ./secrets/nodes, where nautobot-proxmox's Host Baseline job stores
     #     the per-node service-account API tokens it creates (text-file
@@ -150,6 +154,9 @@ services:
     #     Files" Jobs (firmware/jobs).  Always mounted, because Compose has no
     #     conditional mounts: without the firmware profile it is an empty
     #     volume that nothing uses.
+    #   * the TACACS+ logs, for the Jobs in tacacs/jobs (always mounted, as
+    #     above).  The worker can only read them; the Apply Job leaves its file
+    #     in the subdirectory request/.
     # YAML merge cannot append to a list, so the anchor's entries are restated
     # here — keep them in step.  Only the worker (where jobs run) gets write
     # access; the web container reads both, beat only the secrets.
@@ -158,6 +165,7 @@ services:
       - nautobot_git:/opt/nautobot/git
       - ./jobs:/opt/nautobot/jobs
       - ./firmware/jobs:/opt/nautobot/jobs/composer_firmware:ro
+      - ./tacacs/jobs:/opt/nautobot/jobs/composer_tacacs:ro
       - ./secrets:/opt/nautobot/secrets:ro
       - ./secrets/nodes:/opt/nautobot/secrets/nodes
       - ./nautobot_config.py:/opt/nautobot/nautobot_config.py:ro
@@ -165,6 +173,7 @@ services:
       - ./certs/nautobot.crt:/opt/nautobot/nautobot.crt:ro
       - ./certs/nautobot.key:/opt/nautobot/nautobot.key:ro
       - nautobot_firmware:/firmware
+      - nautobot_tacacs_log:/tacacs
     # Group `nginx` of the firmware-download image, which may write to the
     # firmware store (firmware/nginx/30-render-upload.sh);
     # tests/firmware-upload.sh checks the number.
@@ -584,7 +593,7 @@ services:
   # --------------------------------------------------------------------------
   # TACACS+ Server — device AAA (tac_plus-ng)  [profile: tacacs]
   # --------------------------------------------------------------------------
-  # Opt-in: ./setup.sh --with-tacacs   (or: docker compose --profile tacacs up -d --build)
+  # Opt-in: ./setup.sh --with-tacacs   (the Jobs need the profile in .env)
   # Cisco devices authenticate/authorize against this daemon (RFC 8907, TCP/49).
   # Users live in Active Directory (upstream's own Python MAVIS LDAP backend —
   # binds as the user, so AD lockout/expiry policy applies; nested memberOf
@@ -608,7 +617,8 @@ services:
     # no business reading the stack-wide .env with DB credentials.
     environment:
       NAUTOBOT_URL: "http://nautobot:8080"
-      # Renderer activation (empty = static seed config, render loop idle).
+      # For looking up tagged devices (empty = they only change when the Job
+      # "TACACS+: Apply and Report" runs).
       TACACS_NAUTOBOT_TOKEN: "${TACACS_NAUTOBOT_TOKEN:-}"
       TACACS_DEVICE_TAG: "${TACACS_DEVICE_TAG:-tacacs}"
       TACACS_RENDER_INTERVAL: "${TACACS_RENDER_INTERVAL:-300}"
@@ -648,8 +658,11 @@ services:
       # hash file = no break-glass user rendered.  setup.sh generates both.
       TACACS_BREAKGLASS_USER: "${TACACS_BREAKGLASS_USER:-breakglass}"
     volumes:
-      # Rendered config (last-good survives restarts) + accounting logs.
+      # Rendered config and device list, with the keys (last-good survives
+      # restarts).  Never mount this one in another container.
       - nautobot_tacacs:/var/lib/tac_plus-ng
+      # Logs, and the exchange with the TACACS+ Jobs on the Celery worker.
+      - nautobot_tacacs_log:/var/lib/tac_plus-ng/log
       # TACACS-only files: per-device PSKs (./secrets/tacacs/<device>.key — the
       # files Nautobot Secret objects of the text-file provider point at), the
       # break-glass hash, and the AD CA certificate (ad-ca.pem).  Scoped to
@@ -728,8 +741,11 @@ volumes:
   nautobot_firmware:
   # Answer service (profile: answer-service): one-time keys + install reports.
   nautobot_answer_data:
-  # TACACS+ server (profile: tacacs): rendered last-good config + accounting logs.
+  # TACACS+ server (profile: tacacs): rendered last-good config with the keys,
+  # and the logs.  The log volume is created on every install, because
+  # celery_worker mounts it.
   nautobot_tacacs:
+  nautobot_tacacs_log:
 
 networks:
   # Pin the project's network to a fixed, non-conflicting subnet instead of

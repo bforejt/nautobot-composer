@@ -133,9 +133,10 @@ ANSWER_VOLUMES=(
 )
 TACACS_VOLUMES=(
     # TACACS+ server — opt-in profile (Compose-managed, project-prefixed).
-    # Rendered last-good config + accounting logs.  Per-device key files live
+    # Rendered last-good config, and the logs.  Per-device key files live
     # in the ./secrets bind mount, which reset never touches.
     "${PROJECT_NAME}_nautobot_tacacs"
+    "${PROJECT_NAME}_nautobot_tacacs_log"
 )
 # ALL_VOLUMES / KEPT_VOLUMES are assembled after argument parsing, once the
 # --keep-* switches are known.
@@ -186,8 +187,8 @@ Usage: $0 [--force] [--keep-gitlab] [--keep-firmware] [--keep-answer-service]
                                 stale — set a fresh token in .env and restart
                                 the service after the rebuild.
   --keep-tacacs                 Leave the TACACS+ add-on alone: its container
-                                keeps running, the nautobot_tacacs volume
-                                (rendered config, accounting logs) and built
+                                keeps running, the nautobot_tacacs* volumes
+                                (rendered config, logs) and built
                                 image survive.  Per-device key files live in
                                 the ./secrets/tacacs bind mount, never touched
                                 by reset either way.

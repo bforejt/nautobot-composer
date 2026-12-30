@@ -13,7 +13,8 @@ across containers costs more machinery than it saves.
 Availability contract: the daemon never waits for Nautobot.  Boot order is
 last-good config if present, else a freshly rendered seed (empty inventory —
 accepts only the loopback healthcheck user).  Renders that fail leave the
-last-good config serving.
+last-good config serving.  Until Nautobot first answers, the render loop asks
+every 15 seconds.
 """
 
 import os
@@ -45,7 +46,7 @@ def _int_env(name, default):
         return default
 
 
-LOG_DIR = os.path.join(render.STATE_DIR, "log")
+LOG_DIR = render.LOG_DIR
 
 
 def prune_logs():
@@ -55,7 +56,7 @@ def prune_logs():
     if days <= 0:
         return
     cutoff = time.time() - days * 86400
-    for sub in ("acct", "access"):
+    for sub in ("acct", "access", "conn"):
         d = os.path.join(LOG_DIR, sub)
         try:
             entries = os.listdir(d)
@@ -212,17 +213,26 @@ def render_loop(get_pid):
     if have_token:
         log(f"render loop active — reconciling with Nautobot every {interval}s")
     else:
-        log("TACACS_NAUTOBOT_TOKEN unset — render loop idle (static seed config); "
-            "set the token in .env to activate Nautobot-driven rendering. "
-            "Log pruning still runs.")
+        log("TACACS_NAUTOBOT_TOKEN unset — tagged devices are not looked up; devices "
+            "come only from the Job 'TACACS+: Apply and Report'")
+    started = last = time.monotonic()
     while True:
-        time.sleep(interval)
+        time.sleep(2)
         try:
+            delivery = render.take_delivery()
+            if delivery:
+                log("applying the devices from the Job 'TACACS+: Apply and Report'")
+                render.render_once(get_pid(), delivery)
+            # After a start Nautobot may take minutes longer than this container.
+            waiting = have_token and not render.nautobot_answered and time.monotonic() - started < 1200
+            if time.monotonic() - last < (15 if waiting else interval):
+                continue
+            last = time.monotonic()
             prune_logs()
             if have_token:
                 render.render_once(get_pid())
         except Exception as exc:  # never let the loop die and go silently stale
-            log(f"render/prune cycle crashed ({exc}) — will retry in {interval}s")
+            log(f"render/prune cycle crashed ({exc}) — will retry")
 
 
 def main():
@@ -253,8 +263,14 @@ def main():
 
     # Create the date-bucket parents the daemon writes into (it expands the
     # strftime path but does not mkdir -p the directory tree itself).
-    for sub in ("log/acct", "log/access"):
-        os.makedirs(os.path.join(render.STATE_DIR, sub), exist_ok=True)
+    for sub in ("acct", "access", "conn"):
+        os.makedirs(os.path.join(LOG_DIR, sub), exist_ok=True)
+    # Where the Apply Job leaves its file: any user may add one, only its owner
+    # and root may remove it.  An old one holds keys and nobody waits for it.
+    request = os.path.dirname(render.DELIVERY)
+    render.remove(request)
+    os.mkdir(request)
+    os.chmod(request, 0o1777)
 
     # First boot: materialise a config before the daemon starts.  With
     # Nautobot reachable this is already the real inventory; otherwise it is
@@ -275,7 +291,7 @@ def main():
     if os.environ.get("TACACS_OPEN_DEFAULT", "false").strip().lower() == "true":
         log("WARNING: TACACS_OPEN_DEFAULT=true: a catch-all client accepts ANY source IP "
             "holding the default key. Needed only on Docker Desktop (NAT hides device "
-            "IPs); on a native Linux engine set it to false and tag devices in Nautobot")
+            "IPs); on a native Linux engine set it to false and enable devices in Nautobot")
 
     daemon = subprocess.Popen([DAEMON, render.CURRENT_CFG])
     with open(PID_FILE, "w") as fh:
