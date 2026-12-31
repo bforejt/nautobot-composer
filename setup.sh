@@ -395,6 +395,9 @@ Options:
                             secrets-aws     read Secrets from AWS Secrets
                                             Manager and Parameter Store
                             design-builder  Design Builder
+                            napalm-panos, napalm-ros, ...
+                                            NAPALM drivers for more vendors
+                                            (list: README, NAPALM Drivers)
                           Kept in .env (NAUTOBOT_APPS).  Apps are installed
                           when the image is built, so add --build --start
                           (README: Optional Apps)
@@ -1785,8 +1788,10 @@ for app in $APPS_KNOWN; do
     if apps_has "$APPS_DEL" "$app"; then
         if apps_has "$APPS_OLD" "$app"; then
             APPS_CHANGED=true
-            echo "  WARNING: removing the app ${app}.  Its data stays in the database, and what uses" >&2
-            echo "           it stops working (README: Optional Apps, Removing an app)." >&2
+            if [[ "$app" != napalm-* ]]; then   # a driver has no data
+                echo "  WARNING: removing the app ${app}.  Its data stays in the database, and what uses" >&2
+                echo "           it stops working (README: Optional Apps, Removing an app)." >&2
+            fi
         fi
     elif apps_has "$APPS_OLD $APPS_ADD" "$app"; then
         APPS_NEW="${APPS_NEW:+${APPS_NEW},}${app}"

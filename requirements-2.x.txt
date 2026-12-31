@@ -49,6 +49,23 @@ nautobot-circuit-maintenance>=2.0.0,<3.0.0
 #@design-builder nautobot-design-builder>=2.0.0,<3.0.0
 #@secrets-aws nautobot-secrets-providers[aws]>=3.2.0,<4.0.0
 
+# NAPALM drivers, chosen the same way (README: NAPALM Drivers).  They are
+# libraries, not Nautobot Apps, so they need nothing in nautobot_config.py.
+# A second line with the same name is one more package for that driver.
+#@napalm-arubaos-switch napalm-arubaos-switch>=0.2.0,<1.0.0
+#@napalm-aruba-cx napalm-aruba-cx>=0.1.4,<1.0.0
+#@napalm-aruba-cx pyaoscx==1.0.0
+#@napalm-asa napalm-asa>=0.1.4,<1.0.0
+#@napalm-huawei-vrp napalm-huawei-vrp>=1.2.0,<2.0.0
+#@napalm-panos napalm-panos>=0.7.1,<1.0.0
+#@napalm-procurve napalm-procurve>=0.6.0,<1.0.0
+#@napalm-ros napalm-ros>=1.6.1,<2.0.0
+#@napalm-s350 napalm-s350>=0.5.1,<1.0.0
+#@napalm-srlinux napalm-srlinux>=0.3.1,<1.0.0
+#@napalm-sros napalm-sros>=1.0.2,<2.0.0
+#@napalm-vyos napalm-vyos>=0.2.1,<1.0.0
+#@napalm-vyos setuptools<81
+
 # --- Device Onboarding ---
 nautobot-device-onboarding>=4.0.0,<5.0.0
 

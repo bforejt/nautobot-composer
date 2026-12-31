@@ -53,7 +53,7 @@ RUN set -ef; \
         esac; \
         if [ -z "$line" ]; then \
             echo "ERROR: NAUTOBOT_APPS (.env) names '${app}', which is not an optional app for this Nautobot version." >&2; \
-            echo "  Known: $(sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' /tmp/requirements.txt | tr '\n' ' ')" >&2; \
+            echo "  Known: $(sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' /tmp/requirements.txt | sort -u | tr '\n' ' ')" >&2; \
             exit 1; \
         fi; \
         echo "$line" >> /tmp/optional.txt; \

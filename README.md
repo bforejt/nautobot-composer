@@ -18,7 +18,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - TACACS+: [manage the devices and their keys in Nautobot](#manage-devices-from-nautobot), with a Job to apply them and one to show the server's logs. [`tacacs/troubleshoot.sh`](#tacacs-every-ad-login-fails-with-no-answer-from-ldap-backend) finds out why AD logins fail, [`TACACS_AD_TLS_ALLOW_SHORT_KEY`](#configure-field) accepts a domain controller's 1024-bit certificate for now, and `./add-secret.sh --tacacs-breakglass` changes the [break-glass password](#break-glass-local-admin).
 > - Firmware jobs: [upload from the browser by link](#upload-by-link), and [report on or remove files](#report-and-remove-files).
 > - [Backups](#backup--restore) can include `.env`, `secrets/` and the certificates, encrypted: run `./backup.sh --set-passphrase` once. [`clean-media.sh`](#unused-image-files) finds and deletes image files that nothing uses anymore.
-> - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets).
+> - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets), and [NAPALM drivers](#napalm-drivers) for Palo Alto, MikroTik, Aruba and other vendors.
 >
 > **Removed since 1.0**
 >
@@ -112,7 +112,7 @@ The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 sta
 | `--ca FILE` | Install your [organization's root CA](#organization-ca) |
 | **Sign-in and apps** | |
 | `--with-sso[=oidc\|saml]`, `--without-sso` | [Entra ID sign-in](#entra-id-sso-optional) (*start*) |
-| `--with-apps=LIST`, `--without-apps=LIST` | [Optional apps](#optional-apps) (*build*) |
+| `--with-apps=LIST`, `--without-apps=LIST` | [Optional apps](#optional-apps) and [NAPALM drivers](#napalm-drivers) (*build*) |
 | **Add-ons** (*build*) | A `--without-…` switch doesn't stop a container that is running |
 | `--with-gitlab`, `--without-gitlab` | [GitLab](#gitlab-optional) |
 | `--with-firmware`, `--without-firmware` | [Firmware server](#firmware-server-optional) |
@@ -247,9 +247,60 @@ Give several names separated by commas. The list is kept in `.env` (`NAUTOBOT_AP
   Already removed it? Add it back with `--with-apps=design-builder --build --start --wait`, then do the two steps in order. A restored backup from an install that had it behaves the same way.
 - **`secrets-aws`:** Secret records that use an AWS provider stop working. Point them at another provider first. On Nautobot 2.4 it needs Python 3.12 or older.
 
+### NAPALM Drivers
+
+NAPALM is the library behind a device's **Status**, **LLDP Neighbors** and **Configuration** tabs, and Golden Config uses it by default. It comes with drivers for Arista EOS (`eos`), Cisco IOS (`ios`), IOS-XR (`iosxr`, `iosxr_netconf`) and NX-OS (`nxos`, `nxos_ssh`), and Juniper Junos (`junos`). Add other vendors with the same switch as the optional apps:
+
+```bash
+./setup.sh -p 3.12 --with-apps=napalm-panos --build --start --wait
+```
+
+This adds to the apps and drivers you already have. To take one out: `./setup.sh --without-apps=napalm-panos --build --start --wait`.
+
+> **We recommend Python 3.12 for NAPALM drivers** (`-p 3.12`). All drivers below load on it, and several don't on newer versions. `setup.sh` doesn't check this: see [Python versions](#napalm-drivers-and-python-versions).
+
+| Name for `--with-apps` | Devices | NAPALM driver | Network driver |
+|------|---------|---------------|----------------|
+| `napalm-panos` | Palo Alto PAN-OS (XML API) | `panos` | `paloalto_panos` |
+| `napalm-ros` | MikroTik RouterOS (API service) | `ros` | `mikrotik_routeros` |
+| `napalm-aruba-cx` | Aruba CX (REST API) | `aoscx` | `aruba_aoscx` |
+| `napalm-arubaos-switch` | ArubaOS-Switch (REST API) | `arubaoss` | `aruba_os` |
+| `napalm-procurve` | HP ProCurve | `procurve` | `hp_procurve` |
+| `napalm-huawei-vrp` | Huawei VRP | `huawei_vrp` | `huawei` |
+| `napalm-srlinux` | Nokia SR Linux | `srlinux` | `nokia_srl` |
+| `napalm-sros` | Nokia SR OS | `sros` | `nokia_sros` |
+| `napalm-vyos` | VyOS | `vyos` | `vyos` |
+| `napalm-asa` | Cisco ASA (needs the ASA REST API) | `asa` | `cisco_asa` |
+| `napalm-s350` | Cisco Small Business 300/350 | `s350` | `cisco_s300` |
+
+Then, in Nautobot:
+
+1. Open the device's **Platform**. Set **NAPALM driver** and **Network driver** to the values from the table. The device tabs use the first, Golden Config the second.
+2. Give the device that platform, a primary IP address and a login ([Device credentials](#device-credentials)).
+3. Only for Golden Config with `napalm-srlinux`, `napalm-procurve` or `napalm-s350`: Nautobot doesn't know which driver belongs to their network driver. In the admin page's configuration, set `NETWORK_DRIVERS` to:
+
+   ```json
+   {"napalm": {"nokia_srl": "srlinux", "hp_procurve": "procurve", "cisco_s300": "s350"}}
+   ```
+
+To check that a driver loads: `docker compose exec nautobot python -c "import napalm; print(napalm.get_network_driver('panos'))"`
+
+These are community projects. We checked that they install and load, not how they work with real devices. Some have had no release for years, and most don't support every call, so a tab can stay empty or show an error. For example, `panos` has no environment readings for **Status** and doesn't support the call that **LLDP Neighbors** uses.
+
+#### NAPALM drivers and Python versions
+
+This was checked in December 2026 and changes with new releases:
+
+| Driver | Problem |
+|--------|---------|
+| `napalm-panos` | Doesn't build on Python 3.14: it needs `lxml` 5, which has no ready-made package for 3.14 |
+| `napalm-aruba-cx`, `napalm-huawei-vrp`, `napalm-procurve` | Install but don't load on Python 3.13 and later: they use `telnetlib`, which Python removed |
+
+Not offered, because they don't install, don't load, or replace packages that Nautobot needs: Fortinet FortiOS, Extreme EXOS, Dell FTOS, Huawei CloudEngine (`napalm-ce`), Check Point Gaia, and the older Nokia package `napalm-srl`.
+
 ## Installing Nautobot Apps
 
-For the apps under [Optional Apps](#optional-apps), use `--with-apps`. Add any other app by hand:
+For the apps under [Optional Apps](#optional-apps) and the [NAPALM drivers](#napalm-drivers), use `--with-apps`. Add any other app by hand:
 
 1. Add the pip package name to `requirements.txt`:
    ```
@@ -278,7 +329,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
 | `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.14`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>` and `-p <python>`. |
-| `NAUTOBOT_APPS` | [Optional apps](#optional-apps) in the image, e.g. `secrets-aws`. Set with `setup.sh --with-apps=` / `--without-apps=` |
+| `NAUTOBOT_APPS` | [Optional apps](#optional-apps) and [NAPALM drivers](#napalm-drivers) in the image, e.g. `secrets-aws`. Set with `setup.sh --with-apps=` / `--without-apps=` |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
 | `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
@@ -599,7 +650,7 @@ A new install gets Python 3.14 on Nautobot 3.1 or later, the version the officia
 ./setup.sh -p 3.14 --build --start --wait
 ```
 
-This rebuilds the image and restarts Nautobot. Your own Jobs and the ones from Git repositories then run on the new Python too, so try them. To go back, run the same command with `-p 3.12`. Not every Nautobot version has an image for every Python version (2.4 has none newer than 3.12); `setup.sh` stops if there is none.
+This rebuilds the image and restarts Nautobot. Your own Jobs and the ones from Git repositories then run on the new Python too, so try them. To go back, run the same command with `-p 3.12`. If you use [NAPALM drivers](#napalm-drivers), stay on 3.12. Not every Nautobot version has an image for every Python version (2.4 has none newer than 3.12); `setup.sh` stops if there is none.
 
 ### Upgrade Nautobot (major version, e.g. 2.x → 3.x)
 

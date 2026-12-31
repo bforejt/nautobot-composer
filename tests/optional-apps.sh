@@ -20,8 +20,9 @@ FAILED=0
 trap 'docker image rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
 
 cp "$ROOT/Dockerfile" "$ROOT/nautobot_config.py" "$TMP/"
-# Only the optional apps: the others make each build minutes longer.
-grep '^#@' "$ROOT/requirements-${TAG%%.*}.x.txt" > "$TMP/requirements.txt"
+# Only the optional apps: the others make each build minutes longer.  Without
+# the NAPALM drivers: they are not apps, and some don't build on every Python.
+grep '^#@' "$ROOT/requirements-${TAG%%.*}.x.txt" | grep -v '^#@napalm-' > "$TMP/requirements.txt"
 KNOWN="$(sed -n 's/^#@\([a-z0-9-]*\) .*/\1/p' "$TMP/requirements.txt" | tr '\n' ',')"
 
 build() { docker build -q -t "$NAME" --build-arg "NAUTOBOT_VERSION=$TAG" --build-arg "NAUTOBOT_APPS=$1" "$TMP"; }
