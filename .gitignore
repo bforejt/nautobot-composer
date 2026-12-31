@@ -52,6 +52,11 @@ backups/
 *.sql
 *.sql.gz
 *.tar.gz
+*.tar.gz.enc
+# The passphrase, and what restore.sh -t secrets unpacks and replaces
+.backup-passphrase*
+.secrets-restore.*/
+.secrets-replaced_*/
 
 # Photos and screen recordings shared for troubleshooting — never in git
 *.mov

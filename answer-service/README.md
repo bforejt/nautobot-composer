@@ -89,5 +89,6 @@ Do it manually instead if you prefer:
 - `certs/` is git-ignored — the keypair never leaves this host.
 - **Back up** `certs/` (fingerprint baked into prepared installer media),
   `../secrets/nodes/` (tokens recoverable only by node reinstall), and the
-  `nautobot_answer_data` volume — none are covered by `backup.sh`. See the
-  main README's Answer Service section.
+  `nautobot_answer_data` volume. `backup.sh` covers the first two once you
+  set a passphrase (`./backup.sh --set-passphrase`), but not the volume. See
+  the main README's Answer Service section.

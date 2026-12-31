@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # =============================================================================
-# backup.sh — Back up Nautobot database and/or media files
+# backup.sh — Back up Nautobot's database, media files and secrets
 #
 # Creates timestamped backups in ./backups/ (or a custom directory).
 #   Database: pg_dump piped through gzip  -> nautobot_db_v<version>_<timestamp>.sql.gz
 #   Media:    tar of the nautobot_media volume -> nautobot_media_v<version>_<timestamp>.tar.gz
 #
-# Deliberately NOT backed up: .env and ./secrets/ (plaintext credentials —
-# keep their source of truth in a password manager/vault; see secrets/README.md).
+#   Secrets:  .env, secrets/, certs/ and the other certificate folders, as an
+#             encrypted tar -> nautobot_secrets_<timestamp>.tar.gz.enc
+#             Only with a passphrase: run ./backup.sh --set-passphrase once.
 #
 # Usage:
-#   ./backup.sh                  Back up everything (db + media)
+#   ./backup.sh                  Back up everything (db + media, and the
+#                                secrets once a passphrase is set)
 #   ./backup.sh -t db            Database only
 #   ./backup.sh -t media         Media files only
+#   ./backup.sh -t secrets       Secrets only
+#   ./backup.sh --set-passphrase Save the passphrase for the secrets
 #   ./backup.sh -d /mnt/backups  Custom output directory
 #
 # The dump holds password hashes and plaintext API tokens, so every file is
@@ -29,9 +33,13 @@ trap 'echo "ERROR: backup failed at line $LINENO (exit $?)." >&2' ERR
 # into place (failure, Ctrl-C, kill).
 DB_PARTIAL=""
 MEDIA_PARTIAL=""
+SECRETS_PARTIAL=""
+PASS_PARTIAL=""
 cleanup_partials() {
     if [[ -n "$DB_PARTIAL" ]]; then rm -f "$DB_PARTIAL"; fi
     if [[ -n "$MEDIA_PARTIAL" ]]; then rm -f "$MEDIA_PARTIAL"; fi
+    if [[ -n "$SECRETS_PARTIAL" ]]; then rm -f "$SECRETS_PARTIAL"; fi
+    if [[ -n "$PASS_PARTIAL" ]]; then rm -f "$PASS_PARTIAL"; fi
 }
 trap cleanup_partials EXIT
 trap 'echo "Interrupted." >&2; exit 130' INT TERM
@@ -39,7 +47,7 @@ trap 'echo "Interrupted." >&2; exit 130' INT TERM
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TIMESTAMP="$(date +%F_%H%M%S)"
 ENV_FILE="${SCRIPT_DIR}/.env"
-# Throwaway container that reads the media volume.
+# Throwaway container that reads the media volume and the secrets.
 HELPER_IMAGE="${HELPER_IMAGE:-alpine:3.24}"
 
 # Read a variable out of .env the way Compose's dotenv parser resolves it
@@ -75,6 +83,50 @@ missing_value() {
 BACKUP_TYPE="all"
 BACKUP_DIR="${SCRIPT_DIR}/backups"
 MEDIA_VOLUME="nautobot_media"
+SET_PASSPHRASE=false
+
+# The encrypted secrets archive.  What it holds, where present:
+SECRET_ITEMS=( .env secrets certs firmware/certs answer-service/certs docker-compose.override.yml Caddyfile )
+PASS_FILE="${SCRIPT_DIR}/.backup-passphrase"
+SECRETS_PASS=""     # typed in, when there is no PASS_FILE
+CIPHER=( -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 )
+
+# True when the passphrase file has a non-empty first line.
+passphrase_saved() {
+    local line=""
+    [[ -r "$PASS_FILE" ]] && { IFS= read -r line < "$PASS_FILE" || true; }
+    [[ -n "$line" ]]
+}
+
+# openssl enc with the passphrase from memory or the file, never as an
+# argument (ps shows those).
+crypt() {
+    if [[ -n "$SECRETS_PASS" ]]; then
+        openssl enc "${CIPHER[@]}" "$@" -pass fd:3 3< <(printf '%s\n' "$SECRETS_PASS")
+    else
+        openssl enc "${CIPHER[@]}" "$@" -pass "file:${PASS_FILE}"
+    fi
+}
+
+# Ask twice; the answer is in $PASS.  Without a terminal: one line from stdin.
+ask_passphrase() {
+    local again
+    if [[ -t 0 ]]; then
+        IFS= read -rs -p "Passphrase for the secrets backup: " PASS; echo >&2
+        IFS= read -rs -p "Once more: " again; echo >&2
+        if [[ "$PASS" != "$again" ]]; then
+            echo "ERROR: the two are not the same — nothing written." >&2
+            exit 1
+        fi
+    else
+        IFS= read -r PASS || true
+    fi
+    if [[ ${#PASS} -lt 12 ]]; then
+        echo "ERROR: use at least 12 characters: anyone who gets the file can try passphrases" >&2
+        echo "  without limit.  Nothing written." >&2
+        exit 1
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -91,13 +143,25 @@ while [[ $# -gt 0 ]]; do
             BACKUP_DIR="$2"
             shift 2
             ;;
+        --set-passphrase)
+            SET_PASSPHRASE=true
+            shift
+            ;;
         -h|--help)
             echo "Usage: ./backup.sh [-t TYPE] [-d DIR]"
+            echo "       ./backup.sh --set-passphrase"
             echo ""
             echo "Options:"
-            echo "  -t, --type TYPE   What to back up: db, media, all (default: all)"
+            echo "  -t, --type TYPE   What to back up: db, media, secrets, all (default: all)"
             echo "  -d, --dir  DIR    Output directory (default: ./backups)"
+            echo "      --set-passphrase  Save the passphrase that encrypts the secrets, then exit."
+            echo "                    Asks for it, or reads it from a pipe"
             echo "  -h, --help        Show this help message"
+            echo ""
+            echo "secrets: .env, secrets/, certs/, firmware/certs/, answer-service/certs/,"
+            echo "docker-compose.override.yml and Caddyfile, encrypted.  'all' includes them once"
+            echo "a passphrase is set.  Keep it in a password manager: without it, nobody can"
+            echo "open the file.  The database and media files are not encrypted."
             exit 0
             ;;
         *)
@@ -109,12 +173,41 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$BACKUP_TYPE" in
-    db|media|all) ;;
+    db|media|secrets|all) ;;
     *)
-        echo "ERROR: Invalid type '${BACKUP_TYPE}'. Must be db, media, or all." >&2
+        echo "ERROR: Invalid type '${BACKUP_TYPE}'. Must be db, media, secrets, or all." >&2
         exit 1
         ;;
 esac
+
+if [[ "$SET_PASSPHRASE" == true ]]; then
+    ask_passphrase
+    PASS_PARTIAL="${PASS_FILE}.partial"
+    printf '%s\n' "$PASS" > "$PASS_PARTIAL"
+    mv -f "$PASS_PARTIAL" "$PASS_FILE"
+    PASS_PARTIAL=""
+    echo "Saved in ${PASS_FILE}.  ./backup.sh now includes the secrets, encrypted."
+    echo ""
+    echo "KEEP THE PASSPHRASE IN A PASSWORD MANAGER TOO.  If this server is lost, so is this"
+    echo "file, and nobody can open the backup without it.  Older backups keep the"
+    echo "passphrase they were made with."
+    exit 0
+fi
+
+DO_SECRETS=false
+if [[ "$BACKUP_TYPE" == "secrets" ]]; then
+    DO_SECRETS=true
+    if ! passphrase_saved; then
+        if [[ ! -t 0 ]]; then
+            echo "ERROR: no passphrase is set.  Run './backup.sh --set-passphrase' once." >&2
+            exit 1
+        fi
+        ask_passphrase
+        SECRETS_PASS="$PASS"
+    fi
+elif [[ "$BACKUP_TYPE" == "all" ]] && passphrase_saved; then
+    DO_SECRETS=true
+fi
 
 # ---------------------------------------------------------------------------
 # Preflight
@@ -213,6 +306,38 @@ if [[ "$BACKUP_TYPE" == "media" || "$BACKUP_TYPE" == "all" ]]; then
     MEDIA_PARTIAL=""
     MEDIA_SIZE="$(du -h "${BACKUP_DIR}/${MEDIA_FILE}" | cut -f1)"
     echo "  Created: ${BACKUP_DIR}/${MEDIA_FILE} (${MEDIA_SIZE})"
+fi
+
+# ---------------------------------------------------------------------------
+# Secrets backup (encrypted)
+# ---------------------------------------------------------------------------
+if [[ "$DO_SECRETS" == true ]]; then
+    PRESENT=()
+    for item in "${SECRET_ITEMS[@]}"; do
+        if [[ -e "${SCRIPT_DIR}/${item}" ]]; then PRESENT+=( "$item" ); fi
+    done
+    SECRETS_FILE="${BACKUP_DIR}/nautobot_secrets_${TIMESTAMP}.tar.gz.enc"
+    SECRETS_PARTIAL="${SECRETS_FILE}.partial"
+    echo "Backing up secrets and certificates (encrypted)..."
+    # The helper is root, so it can read files that this user can't.  Nothing
+    # unencrypted is written.  -h: a link is stored as the file it points to.
+    if ! docker run --rm -v "${SCRIPT_DIR}:/src:ro" "$HELPER_IMAGE" \
+        tar czhf - -C /src --exclude README.md --exclude .gitkeep --exclude .gitignore "${PRESENT[@]}" \
+        | crypt -salt > "$SECRETS_PARTIAL"; then
+        echo "ERROR: the secrets archive failed — no secrets backup written." >&2
+        exit 1
+    fi
+    # openssl doesn't notice every damage; gzip's checksum does.
+    if ! crypt -d -in "$SECRETS_PARTIAL" | gzip -t; then
+        echo "ERROR: the secrets archive can't be read back — no secrets backup written." >&2
+        exit 1
+    fi
+    mv -f "$SECRETS_PARTIAL" "$SECRETS_FILE"
+    SECRETS_PARTIAL=""
+    echo "  Created: ${SECRETS_FILE} ($(du -h "$SECRETS_FILE" | cut -f1))"
+elif [[ "$BACKUP_TYPE" == "all" ]]; then
+    echo "NOTE: .env, secrets/ and certs/ are not in this backup.  To include them,"
+    echo "  encrypted, run once: ./backup.sh --set-passphrase"
 fi
 
 echo ""

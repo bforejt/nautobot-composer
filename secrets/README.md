@@ -42,6 +42,7 @@ Nautobot's built-in **Text File** secrets provider reads the file at
 - Nautobot-side exposure is governed by RBAC: anyone permitted to create
   Secrets and view their values can read any *container*-readable path, not
   just this directory. Restrict `extras | secret` permissions accordingly.
-- `backup.sh` does **not** back up this directory; keep your secret source
-  of truth (password manager, vault) elsewhere and treat these files as a
-  cache you can repopulate.
+- `backup.sh` includes this directory only encrypted, and only once you set a
+  passphrase (`./backup.sh --set-passphrase`). Without one, keep your secret
+  source of truth (password manager, vault) elsewhere and treat these files as
+  a cache you can repopulate.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# restore.sh — Restore Nautobot database and/or media files from backup
+# restore.sh — Restore Nautobot's database, media files or secrets from backup
 #
 # By default, finds the most recent backup files in ./backups/.
 # Use --db-file / --media-file to specify exact files.
@@ -21,6 +21,8 @@
 #   ./restore.sh -t db                         Restore latest database only
 #   ./restore.sh --db-file backups/my.sql.gz   Restore a specific DB backup
 #   ./restore.sh -d /mnt/backups               Search a custom directory
+#   ./restore.sh -t secrets                    Restore .env, secrets/ and certs/
+#                                              on a new server, before setup.sh
 # =============================================================================
 set -euo pipefail
 
@@ -88,6 +90,7 @@ RESTORE_TYPE="all"
 BACKUP_DIR="${SCRIPT_DIR}/backups"
 DB_FILE=""
 MEDIA_FILE=""
+SECRETS_FILE=""
 MEDIA_VOLUME="nautobot_media"
 NAUTOBOT_UID=999
 NAUTOBOT_GID=999
@@ -95,6 +98,29 @@ APP_STOPPED=false
 RUNNING_APP=""
 DB_LOADING=false
 FORCE_VERSION=false
+
+# The encrypted secrets archive.  What it holds, where present:
+SECRET_ITEMS=( .env secrets certs firmware/certs answer-service/certs docker-compose.override.yml Caddyfile )
+PASS_FILE="${SCRIPT_DIR}/.backup-passphrase"
+SECRETS_PASS=""     # typed in, when there is no PASS_FILE
+CIPHER=( -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 )
+
+# True when the passphrase file has a non-empty first line.
+passphrase_saved() {
+    local line=""
+    [[ -r "$PASS_FILE" ]] && { IFS= read -r line < "$PASS_FILE" || true; }
+    [[ -n "$line" ]]
+}
+
+# openssl enc with the passphrase from memory or the file, never as an
+# argument (ps shows those).
+crypt() {
+    if [[ -n "$SECRETS_PASS" ]]; then
+        openssl enc "${CIPHER[@]}" "$@" -pass fd:3 3< <(printf '%s\n' "$SECRETS_PASS")
+    else
+        openssl enc "${CIPHER[@]}" "$@" -pass "file:${PASS_FILE}"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -121,18 +147,26 @@ while [[ $# -gt 0 ]]; do
             MEDIA_FILE="$2"
             shift 2
             ;;
+        --secrets-file)
+            [[ $# -ge 2 && -n "$2" ]] || missing_value "$1"
+            SECRETS_FILE="$2"
+            shift 2
+            ;;
         --force-version)
             FORCE_VERSION=true
             shift
             ;;
         -h|--help)
             echo "Usage: ./restore.sh [-t TYPE] [-d DIR] [--db-file FILE] [--media-file FILE] [--force-version]"
+            echo "       ./restore.sh -t secrets [-d DIR] [--secrets-file FILE]"
             echo ""
             echo "Options:"
-            echo "  -t, --type TYPE        What to restore: db, media, all (default: all)"
+            echo "  -t, --type TYPE        What to restore: db, media, all (default: all), or"
+            echo "                         secrets (never part of all)"
             echo "  -d, --dir  DIR         Directory to search for backups (default: ./backups)"
             echo "      --db-file FILE     Specific database backup file"
             echo "      --media-file FILE  Specific media backup file"
+            echo "      --secrets-file FILE  Specific secrets backup file"
             echo "      --force-version    Restore a database backup taken on a NEWER Nautobot"
             echo "                         than the one it is restored into (refused otherwise)"
             echo "  -h, --help             Show this help message"
@@ -140,6 +174,7 @@ while [[ $# -gt 0 ]]; do
             echo "Supported formats:"
             echo "  Database: .sql.gz (gzipped) or .sql (plain)"
             echo "  Media:    .tar.gz or .tgz"
+            echo "  Secrets:  .tar.gz.enc (from backup.sh; needs its passphrase)"
             echo ""
             echo "A database restore stops the running Nautobot app containers for"
             echo "the load and restarts the ones it stopped when finished.  The dump"
@@ -150,6 +185,11 @@ while [[ $# -gt 0 ]]; do
             echo "When no file is specified, the most recent matching backup in"
             echo "the backup directory is used automatically.  With -t all, the"
             echo "media backup from the same run as the database backup is used."
+            echo ""
+            echo "-t secrets puts back .env, secrets/, certs/ and the other certificate"
+            echo "folders.  It is meant for a new server, before the first ./setup.sh.  On an"
+            echo "existing install, stop the stack first.  What it replaces is kept in"
+            echo "./.secrets-replaced_<timestamp>/."
             exit 0
             ;;
         *)
@@ -161,12 +201,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$RESTORE_TYPE" in
-    db|media|all) ;;
+    db|media|secrets|all) ;;
     *)
-        echo "ERROR: Invalid type '${RESTORE_TYPE}'. Must be db, media, or all." >&2
+        echo "ERROR: Invalid type '${RESTORE_TYPE}'. Must be db, media, secrets, or all." >&2
         exit 1
         ;;
 esac
+if [[ -n "$SECRETS_FILE" && "$RESTORE_TYPE" != "secrets" ]]; then
+    echo "ERROR: --secrets-file needs -t secrets." >&2
+    exit 1
+fi
 
 # The tier guard below reads NAUTOBOT_ENV from .env.  A .env that exists but
 # cannot be read must not pass as "not set" (= lab): refuse instead.
@@ -237,6 +281,148 @@ backup_ts() {
 
 DB_PATTERNS=( "nautobot_db_*.sql.gz" "nautobot_db_*.sql" "nautobot-db-*.sql.gz" "nautobot-db-*.sql" )
 MEDIA_PATTERNS=( "nautobot_media_*.tar.gz" "nautobot_media_*.tgz" "nautobot-media-*.tar.gz" "nautobot-media-*.tgz" )
+
+# ---------------------------------------------------------------------------
+# Secrets (-t secrets): on its own, never part of a database restore
+# ---------------------------------------------------------------------------
+STAGE=""
+cleanup_stage() {
+    # Root-owned on Linux, so through the helper.
+    if [[ -n "$STAGE" && -d "${SCRIPT_DIR}/${STAGE}" ]]; then
+        docker run --rm -v "${SCRIPT_DIR}:/project" "$HELPER_IMAGE" rm -rf "/project/${STAGE:?}" || true
+    fi
+}
+
+restore_secrets() {
+    local names name dir tier answer replaced volume=false rc=0
+
+    # Running containers keep the old files open, and a changed .env breaks them.
+    for dir in "$SCRIPT_DIR" "$(cd "$SCRIPT_DIR" && pwd -P)"; do
+        if [[ -n "$(docker ps -q --filter "label=com.docker.compose.project.working_dir=${dir}")" ]]; then
+            echo "ERROR: this stack is running.  Stop it first: docker compose stop" >&2
+            exit 1
+        fi
+    done
+
+    if [[ -z "$SECRETS_FILE" ]]; then
+        SECRETS_FILE="$(find_latest "$BACKUP_DIR" "nautobot_secrets_*.tar.gz.enc")"
+    fi
+    if [[ -z "$SECRETS_FILE" || ! -f "$SECRETS_FILE" ]]; then
+        echo "ERROR: Secrets backup not found: ${SECRETS_FILE:-no nautobot_secrets_*.tar.gz.enc in ${BACKUP_DIR}}" >&2
+        exit 1
+    fi
+
+    # The saved passphrase may be a newer one than the backup's.
+    if ! passphrase_saved || ! crypt -d -in "$SECRETS_FILE" 2>/dev/null | gzip -t 2>/dev/null; then
+        if [[ ! -t 0 ]]; then
+            echo "ERROR: ${PASS_FILE} is missing or doesn't open this backup, and there is" >&2
+            echo "  no terminal to ask for the passphrase.  Nothing changed." >&2
+            exit 1
+        fi
+        IFS= read -rs -p "Passphrase of ${SECRETS_FILE##*/}: " SECRETS_PASS; echo >&2
+        if [[ -z "$SECRETS_PASS" ]] || ! crypt -d -in "$SECRETS_FILE" 2>/dev/null | gzip -t 2>/dev/null; then
+            echo "ERROR: wrong passphrase, or the file is damaged.  Nothing changed." >&2
+            exit 1
+        fi
+    fi
+
+    # Only what backup.sh puts in.
+    if ! names="$(crypt -d -in "$SECRETS_FILE" | tar tzf -)"; then
+        echo "ERROR: ${SECRETS_FILE} does not hold a readable archive.  Nothing changed." >&2
+        exit 1
+    fi
+    while IFS= read -r name; do
+        case "/${name}/" in
+            */../*) ;;
+            /.env/|/docker-compose.override.yml/|/Caddyfile/) continue ;;
+            /secrets/*|/certs/*|/firmware/certs/*|/answer-service/certs/*) continue ;;
+        esac
+        echo "ERROR: the archive has a path that backup.sh does not write.  Nothing changed." >&2
+        exit 1
+    done <<< "$names"
+
+    echo "Nautobot Restore"
+    echo "  Secrets:  ${SECRETS_FILE}"
+    echo "  Replaces .env, secrets/, certs/ and the other certificate folders, as far as"
+    echo "  the backup has them."
+    echo ""
+    tier="$(env_value NAUTOBOT_ENV)"
+    if [[ -n "$tier" && "$tier" != "lab" ]]; then
+        printf "Type the environment name '%s' to continue: " "$tier"
+        read -r answer
+        [[ "$answer" == "$tier" ]] || { echo "Aborted."; exit 0; }
+    else
+        printf 'Continue? [y/N] '
+        read -r answer
+        [[ "$answer" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
+    fi
+
+    # Unpack in a container that sees only this folder: no path or link in the
+    # archive can reach anything else.
+    trap cleanup_stage EXIT
+    STAGE=".secrets-restore.$$"
+    (umask 077 && mkdir "${SCRIPT_DIR}/${STAGE}")
+    if ! crypt -d -in "$SECRETS_FILE" | docker run --rm -i -v "${SCRIPT_DIR}/${STAGE}:/stage" "$HELPER_IMAGE" \
+        sh -c 'cd /stage && tar xzf - && [ -z "$(find . ! -type f ! -type d)" ]'; then
+        echo "ERROR: could not unpack the archive, or it holds links.  Nothing changed." >&2
+        exit 1
+    fi
+
+    if docker volume inspect nautobot_postgres_data >/dev/null 2>&1; then volume=true; fi
+    replaced=".secrets-replaced_$(date +%Y%m%d_%H%M%S)"
+    docker run --rm -v "${SCRIPT_DIR}:/project" -w /project "$HELPER_IMAGE" sh -ec '
+        stage=$1 replaced=$2 uid=$3 gid=$4 container_gid=$5 volume=$6; shift 6
+        password() { grep "^POSTGRES_PASSWORD=" "$1" | tail -n 1; }
+        if [ "$volume" = true ] && [ -f .env ] && [ -f "$stage/.env" ] \
+            && [ "$(password .env)" != "$(password "$stage/.env")" ]; then
+            exit 3
+        fi
+        mkdir -m 700 "$replaced"
+        chown "$uid:$gid" "$replaced"
+        for item in "$@"; do
+            [ -e "$stage/$item" ] || continue
+            if [ -e "$item" ]; then
+                mkdir -p "$replaced/$(dirname "$item")"
+                mv "$item" "$replaced/$item"
+            fi
+            mkdir -p "$(dirname "$item")"
+            mv "$stage/$item" "$item"
+            chown -R "$uid:$gid" "$item"
+        done
+        # The backup leaves out the files that git tracks: put them back.
+        (cd "$replaced" && find . -name README.md -o -name .gitkeep -o -name .gitignore) | while read -r file; do
+            mkdir -p "$(dirname "$file")"
+            mv "$replaced/$file" "$file"
+        done
+        for item in secrets certs; do
+            if [ -d "$item" ]; then chown -R "$uid:$container_gid" "$item"; fi
+        done
+        chown -R "$uid:$gid" "$replaced"
+        # Nothing is left in it on a new server.
+        find "$replaced" -depth -type d -empty -exec rmdir {} \;
+    ' sh "$STAGE" "$replaced" "$(id -u)" "$(id -g)" "$NAUTOBOT_GID" "$volume" "${SECRET_ITEMS[@]}" || rc=$?
+    if [[ $rc -eq 3 ]]; then
+        echo "ERROR: the backup's .env has another database password than this install, and the" >&2
+        echo "  existing database keeps its own.  Nothing changed.  On a new server, restore the" >&2
+        echo "  secrets before the first ./setup.sh." >&2
+        exit 1
+    elif [[ $rc -ne 0 ]]; then
+        echo "ERROR: the restore stopped part way.  Files already replaced are in ./${replaced}/." >&2
+        exit 1
+    fi
+
+    echo "Secrets restored."
+    if [[ -d "${SCRIPT_DIR}/${replaced}" ]]; then
+        echo "  The files they replaced are in ./${replaced}/, unencrypted: delete it when all works."
+    fi
+    echo "  Next: ./setup.sh --build --start --wait   (keeps this .env, corrects the permissions)"
+    echo "  Then: ./restore.sh                        (database and media)"
+}
+
+if [[ "$RESTORE_TYPE" == "secrets" ]]; then
+    restore_secrets
+    exit 0
+fi
 
 # -t all: pair the two files from the SAME backup run.  The database file
 # anchors the pair (the newest one, or --db-file); the media file of that run

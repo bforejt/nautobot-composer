@@ -6,7 +6,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > **`main` has changed a lot since version 1.0. Decide before you pull it:**
 >
 > - **To keep things as they are, use 1.0** (tag `v1.0.0`): `git fetch --tags && git checkout v1.0.0`. For a new clone, add `--branch v1.0.0`.
-> - **To move to `main`, read the changes below first.** We tried to keep it compatible with existing installs, but that is **not guaranteed**. Take a backup (`./backup.sh`, plus a copy of `.env` and `secrets/`, which it does not cover), and try the update in a lab first. The full list and the steps are in [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
+> - **To move to `main`, read the changes below first.** We tried to keep it compatible with existing installs, but that is **not guaranteed**. Take a backup (`./backup.sh`, plus a copy of `.env`, `secrets/` and `certs/`, which the 1.0 version does not cover), and try the update in a lab first. The full list and the steps are in [Updating this repository on an existing install](#updating-this-repository-on-an-existing-install).
 >
 > If you have already run a newer `main`, checking out 1.0 changes only the code, not your `.env`, database or volumes.
 >
@@ -17,6 +17,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - [`setup.sh --ca`](#organization-ca) to install your organization's root CA. The TACACS+ server checks the domain controllers with it.
 > - TACACS+: [manage the devices and their keys in Nautobot](#manage-devices-from-nautobot), with a Job to apply them and one to show the server's logs. [`tacacs/troubleshoot.sh`](#tacacs-every-ad-login-fails-with-no-answer-from-ldap-backend) finds out why AD logins fail, [`TACACS_AD_TLS_ALLOW_SHORT_KEY`](#configure-field) accepts a domain controller's 1024-bit certificate for now, and `./add-secret.sh --tacacs-breakglass` changes the [break-glass password](#break-glass-local-admin).
 > - Firmware jobs: [upload from the browser by link](#upload-by-link), and [report on or remove files](#report-and-remove-files).
+> - [Backups](#backup--restore) can include `.env`, `secrets/` and the certificates, encrypted: run `./backup.sh --set-passphrase` once. [`clean-media.sh`](#unused-image-files) finds and deletes image files that nothing uses anymore.
 > - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets).
 >
 > **Removed since 1.0**
@@ -185,8 +186,9 @@ nautobot-composer/
 ├── templates/sso/login.html  # SSO-first login page (used only with SSO on; bind-mounted)
 ├── setup.sh                  # Initialization (secrets, volumes, version, optional --build/--start/--wait)
 ├── reset.sh                  # Full destructive reset (containers, volumes, .env, images; --keep-* to exclude, --dry-run to preview)
-├── backup.sh                 # Back up database and/or media files
-├── restore.sh                # Restore database and/or media from backup
+├── backup.sh                 # Back up database, media files and (encrypted) secrets
+├── restore.sh                # Restore database, media or secrets from backup
+├── clean-media.sh            # Find and delete image files that nothing in Nautobot uses
 ├── load-test-data.sh         # One-shot synthetic data loader (fresh-install only)
 ├── add-secret.sh             # Create/rotate a secret file for the text-file provider (hidden prompt or stdin); change the TACACS+ break-glass password
 ├── install-systemd.sh        # Optional Linux systemd service installer
@@ -404,10 +406,10 @@ Then `docker compose restart nautobot celery_worker celery_beat` (config is bind
 
 ### Backup & Restore
 
-Use `backup.sh` and `restore.sh` to manage database and media backups. Files are saved to `./backups/` by default. A database restore briefly stops the *running* Nautobot app containers (Postgres refuses to drop a database with live sessions — celery beat holds one even at idle) and restarts exactly the ones it stopped afterward.
+Use `backup.sh` and `restore.sh` to back up and restore the database, the media files and, encrypted, the [secrets and certificates](#secrets-and-certificates). Files are saved to `./backups/` by default. A database restore briefly stops the *running* Nautobot app containers (Postgres refuses to drop a database with live sessions — celery beat holds one even at idle) and restarts exactly the ones it stopped afterward.
 
 ```bash
-# Back up everything (database + media)
+# Back up everything (database + media, and the secrets once a passphrase is set)
 ./backup.sh
 
 # Back up database only
@@ -433,6 +435,43 @@ What the scripts check and guarantee:
 - **Pairing.** `-t all` restores the media archive with the same timestamp as the database dump; if there is none it warns and uses the newest media archive.
 - **The database is loaded beside the live one, then swapped in.** The dump goes into `<db>_restore` and stops at the first error; a failed load drops that copy and restarts Nautobot on the untouched original. On success the original is renamed `<db>_pre_restore_<timestamp>` and **kept** — the script prints the `DROP DATABASE` command to run once you've checked the restore. So a restore needs free disk for two copies of the database.
 - **Media** is extracted to a temporary folder in the volume and swapped in only after a complete extract.
+
+#### Secrets and certificates
+
+Without `.env` and `secrets/`, a database backup alone does not bring a lost server back. Set a passphrase once, and every `./backup.sh` includes them, encrypted (also in the backup that `setup.sh --upgrade` makes, unless you use `--skip-backup`):
+
+```bash
+./backup.sh --set-passphrase
+```
+
+> **Keep the passphrase in a password manager too.** The script saves it in `./.backup-passphrase` (mode `600`, not in git, not mounted into any Nautobot container). If the server is lost, so is that file, and nobody can open the backup without the passphrase.
+
+- The file is `nautobot_secrets_<timestamp>.tar.gz.enc`. It holds `.env`, `secrets/`, `certs/` (with the organization CA), `firmware/certs/`, `answer-service/certs/`, `docker-compose.override.yml` and `Caddyfile`, as far as they exist.
+- **The database and media files are not encrypted.** Keep the backup folder private.
+- Without a passphrase, `./backup.sh` works as before and says that the secrets are missing. `./backup.sh -t secrets` then asks for one and does not save it.
+- To look inside without `restore.sh`: `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in FILE | tar tzf -`
+
+**To rebuild a lost server,** clone this repository on the new one, copy the backup files to `./backups/`, and run:
+
+```bash
+./restore.sh -t secrets                  # asks for the passphrase
+./setup.sh --build --start --wait        # keeps the restored .env
+./restore.sh                             # database and media
+./backup.sh --set-passphrase             # the passphrase itself is not in the backup
+```
+
+`./restore.sh` restores the secrets only with `-t secrets`. It refuses while the stack is running, or when an existing database uses another password than the backup's `.env`. The files it replaces are kept, unencrypted, in `./.secrets-replaced_<timestamp>/`: delete that folder when all works.
+
+#### Unused image files
+
+When you delete a location, rack or device, Nautobot deletes its images from the database but leaves the files. To find and delete them:
+
+```bash
+./clean-media.sh            # lists the files and their total size; changes nothing
+./clean-media.sh --delete   # lists them, asks, then deletes them
+```
+
+It looks in `image-attachments/`, `devicetype-images/` and `moduletype-images/` for files that no record uses, or whose object no longer exists. Files from the last 24 hours and all other folders, such as branding, are left alone. Deleting can't be undone; `./backup.sh -t media` makes a copy first.
 
 ### Reset
 
@@ -535,7 +574,7 @@ What it does, in order:
 1. Checks that Nautobot, both Celery workers and the database are running, reads the running version, and looks up the target on Docker Hub. It refuses a different minor or major version (use `-v`, see the next section), a downgrade, an SSO setup the target can't run, and a pending PostgreSQL major-version change. Every refusal leaves the stack and `.env` untouched.
 2. Tags the running Nautobot images `pre-upgrade-<old version>`, for rollback.
 3. Pulls the PostgreSQL 17.x and Valkey 8.x patch images and rebuilds Nautobot and the other locally built images (TACACS+, firmware download) on fresh base images, then checks that the new image carries the target release. The stack keeps serving meanwhile. Apps in `requirements-*.x.txt` are reinstalled, at the newest release their pins allow, when the Nautobot base image changed.
-4. Stops Nautobot and the Celery workers (a job still running after 10 seconds is stopped), then runs `./backup.sh` (database and media). Backing up the quiet database means nothing written before the cutover is missing from the backup.
+4. Stops Nautobot and the Celery workers (a job still running after 10 seconds is stopped), then runs `./backup.sh` (database and media, and the secrets if you set a passphrase). Backing up the quiet database means nothing written before the cutover is missing from the backup.
 5. Starts Nautobot alone, so the database migrations run once with no old worker running, and waits until it is healthy.
 6. Starts the rest of the stack, checks that the new version is running, and prints the backup files and the rollback commands.
 
@@ -701,7 +740,7 @@ Rotation is step 1 alone: the provider re-reads the file on every access, so the
 
 - Secret values sit on the host in plaintext at mode `640` — the **same trust level as `.env`**, which already holds the database and admin credentials. Nautobot's mount is read-only; one deliberate, scoped exception exists to "nothing in the stack writes secrets": the directory `./secrets/nodes/` — per-node Proxmox API tokens no human ever handles. Two writers, nothing else: the opt-in [Answer Service](#answer-service-optional) (the token it captures at a freshly installed machine's first boot) and the **Celery worker**, the only Nautobot container with a read-write mount of that one directory (the service-account tokens nautobot-proxmox's *Host Baseline* job creates — Datadog, PDM). `setup.sh` makes it group-writable (`770`) for the stack GID; the web and beat containers keep the read-only view.
 - The text-file provider reads any path the *container* user can read, not just `./secrets/` — a Nautobot user permitted to create Secrets and view their values could point one at `nautobot_config.py`. That is inherent to the provider; the control is Nautobot RBAC on `extras | secret` permissions.
-- `backup.sh` deliberately does **not** back up `./secrets/` — keep the source of truth in a password manager or vault and treat the files as a repopulatable cache. `reset.sh` leaves them untouched (host files, like `./jobs`). Exception: `./secrets/nodes/` is *not* repopulatable — see the [Answer Service](#answer-service-optional) backup notes.
+- `backup.sh` includes `./secrets/` only [encrypted, once you set a passphrase](#secrets-and-certificates). Without that, keep the source of truth in a password manager or vault and treat the files as a repopulatable cache. `reset.sh` leaves them untouched (host files, like `./jobs`). Exception: `./secrets/nodes/` is *not* repopulatable — see the [Answer Service](#answer-service-optional) backup notes.
 - Everything in `secrets/` except its README is gitignored.
 
 ### AWS secrets
@@ -822,7 +861,7 @@ It accepts PEM, DER (`.cer` from Windows) and `.p7b` files, with one or more cer
 - **What uses it:** the TACACS+ server, to check the domain controllers. `--ca` restarts that container if it runs. Nautobot itself doesn't use it yet.
 - **Go back:** `./setup.sh --ca certs/ca/org-ca.pem.previous`. To remove it, delete `certs/ca/org-ca.pem` and run `docker compose restart tacacs`.
 - **Updating an existing install:** rebuild the TACACS+ image once: `docker compose up -d --build --no-deps tacacs`. A CA file in `./secrets/tacacs/ad-ca.pem` keeps working, and is used instead of this one until you delete it.
-- **Backups:** `backup.sh` doesn't include it. Keep the original file.
+- **Backups:** `backup.sh` includes it [once you set a passphrase](#secrets-and-certificates). Without one, keep the original file.
 
 ## GitLab (Optional)
 
@@ -1121,7 +1160,7 @@ hand (see `env.example`). Full variable
 reference: the nautobot-proxmox repo's `bmc/answer_service/README.md`;
 workflow: its `docs/baremetal-install.md` "media forge" section.
 
-**What to back up** (not covered by `backup.sh`, which handles database + media):
+**What to back up** (`backup.sh` covers the files [once you set a passphrase](#secrets-and-certificates), but not the volume):
 
 - `answer-service/certs/` — the TLS keypair. Its SHA256 fingerprint is **baked into prepared installer ISOs/PXE artifacts**; losing the key means regenerating it *and* re-preparing all installer media.
 - `./secrets/nodes/` — per-node Proxmox API tokens captured at firstboot. Unlike the rest of `./secrets/` these are **not** a repopulatable cache: a lost deploy token is recoverable only by reinstalling that node. (The service-account tokens the Host Baseline job stores beside them are recoverable by re-running that job: a token whose Secret is missing is rotated.)
@@ -1279,7 +1318,7 @@ Validate from the device with `test aaa group TACGRP <user> <pass> legacy`, whic
 ### Notes & caveats
 
 - **TLS:** classic TACACS+ obfuscation is *not* encryption (RFC 8907 §10.1) — deploy on an isolated management network. TACACS+-over-TLS-1.3 (RFC 9887) exists and IOS-XE supports it from 17.18.1, but with early-field interop caveats; it's a later opt-in, not the default here.
-- **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, AD CA) and the Secrets' own files in `./secrets/`. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
+- **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, AD CA) and the Secrets' own files in `./secrets/`. `backup.sh` covers the files [once you set a passphrase](#secrets-and-certificates), but not the volume. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
 - **Updating from the custom field `tacacs_secret`:** older versions read the Secret's name from a custom field. Create the relationship, choose each device's Secret there, delete the custom field, and run **TACACS+: Apply and Report**. Until then the server keeps the keys it has.
 - **Updating from before the Jobs:** older log files stay in the `nautobot_tacacs` volume, where Show Logs doesn't see them.
 - **Reset:** `./reset.sh` removes the container, both volumes, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
@@ -1653,7 +1692,7 @@ Other items the override doesn't (and shouldn't) handle for you:
 - **Set `NAUTOBOT_CSRF_TRUSTED_ORIGINS`** in `.env` to the proxy's origin (e.g. `https://nautobot.example.com`). Secure cookies are already on.
 - **Firewall the published ports.** On Linux, ports Docker publishes (443, and the add-ons' 49, 80, 8800, 9443) bypass ufw and firewalld's normal input rules: filter them in the `DOCKER-USER` iptables chain, or bind add-ons to a management IP with their `*_BIND_ADDRESS` settings.
 - **Use strong, unique passwords** for Postgres and the superuser account. `setup.sh` generates 24-char random ones, but if you've reused or weakened them, regenerate.
-- **Back up Postgres and media regularly** — `./backup.sh` writes to `./backups/` by default; point `--dir` at a path your existing backup tooling replicates/snapshots/uploads.
+- **Back up Postgres, media and secrets regularly** — run `./backup.sh --set-passphrase` once to include the secrets. `./backup.sh` writes to `./backups/` by default; point `--dir` at a path your existing backup tooling replicates/snapshots/uploads.
 - **Consider managed Postgres and Valkey** (RDS/Cloud SQL, ElastiCache/Memorystore) for HA deployments — drop the matching service from compose and point `NAUTOBOT_DB_HOST` / `NAUTOBOT_REDIS_HOST` externally.
 
 - **Container log rotation is already configured** (`max-size: 10m`, `max-file: 5` per service). Increase the retention in `docker-compose.yml`'s `x-default-logging` anchor if you don't have an external log aggregator.
