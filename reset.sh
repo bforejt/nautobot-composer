@@ -133,8 +133,7 @@ ANSWER_VOLUMES=(
 )
 TACACS_VOLUMES=(
     # TACACS+ server — opt-in profile (Compose-managed, project-prefixed).
-    # Rendered last-good config, and the logs.  Per-device key files live
-    # in the ./secrets bind mount, which reset never touches.
+    # Rendered last-good config, and the logs.
     "${PROJECT_NAME}_nautobot_tacacs"
     "${PROJECT_NAME}_nautobot_tacacs_log"
 )
@@ -189,17 +188,11 @@ Usage: $0 [--force] [--keep-gitlab] [--keep-firmware] [--keep-answer-service]
   --keep-tacacs                 Leave the TACACS+ add-on alone: its container
                                 keeps running, the nautobot_tacacs* volumes
                                 (rendered config, logs) and built
-                                image survive.  Per-device key files live in
-                                the ./secrets/tacacs bind mount, never touched
-                                by reset either way.
+                                image survive.
                                 NOTE: without --keep-env, the regenerated .env
                                 gets a NEW TACACS_DEFAULT_KEY (the kept
                                 container keeps serving the OLD key until it is
-                                recreated — re-sync device configs first) AND a
-                                stale TACACS_NAUTOBOT_TOKEN, since the core
-                                reset wipes Nautobot's DB: set a fresh token in
-                                .env and recreate the container to resume
-                                Nautobot reconciliation.
+                                recreated — re-sync device configs first).
   --keep-env                    Keep the .env file (secrets, passwords,
                                 COMPOSE_PROFILES selection).
   --dry-run                     Print what would be stopped/removed/kept and

@@ -15,7 +15,7 @@
 # so this works identically on Linux and macOS without sudo.
 #
 # Usage:
-#   ./setup.sh                        Latest Nautobot 3.3 on Python 3.12
+#   ./setup.sh                        Latest Nautobot 3.3 on Python 3.14
 #   ./setup.sh -v 3.0                 Nautobot 3.0 on Python 3.12
 #   ./setup.sh -v 2.4                 Nautobot 2.4 on Python 3.12
 #   ./setup.sh -v 3.3 -p 3.11        Nautobot 3.3 on Python 3.11
@@ -24,14 +24,14 @@
 #   ./setup.sh --debug                Enable bash trace (set -x)
 #
 # Without -v, an existing install keeps the version already in .env; the
-# 3.3 default applies to a new install.
+# 3.3 default applies to a new install.  The same goes for Python without -p.
 # =============================================================================
 
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
 NAUTOBOT_VERSION="3.3"
-PYTHON_VERSION="3.12"
+PYTHON_VERSION=""     # see default_python
 VERSION_EXPLICIT=false
 PYTHON_EXPLICIT=false
 DEBUG_MODE=false
@@ -281,7 +281,7 @@ Options:
                           version in .env unless -v is given; a new install
                           defaults to 3.3
   -p, --python  PYTHON    Python version suffix (default: the one in .env,
-                          else 3.12)
+                          else 3.14, or 3.12 for Nautobot before 3.1)
       --upgrade[=X.Y.Z]   In-place patch upgrade of a running stack: back up
                           the database and media (./backup.sh), pull the
                           PostgreSQL 17.x / Valkey 8.x patch images, rebuild
@@ -513,6 +513,16 @@ if [[ "$DO_WAIT" == true && "$DO_START" != true ]]; then
     DO_START=true
 fi
 
+# The Python version for Nautobot $1 on a new install.  3.14 is also what
+# networktocode/nautobot's tags without -py have since 3.1; 2.4 ends at 3.12.
+default_python() {
+    if [[ "$1" =~ ^([0-9]+)\.([0-9]+) ]] && (( BASH_REMATCH[1] * 100 + BASH_REMATCH[2] < 301 )); then
+        echo 3.12
+    else
+        echo 3.14
+    fi
+}
+[[ "$PYTHON_EXPLICIT" == true ]] || PYTHON_VERSION="$(default_python "$NAUTOBOT_VERSION")"
 NAUTOBOT_IMAGE_TAG="${NAUTOBOT_VERSION}-py${PYTHON_VERSION}"
 
 if [[ "$DEBUG_MODE" == true ]]; then
@@ -1468,15 +1478,15 @@ fi
 # ---------------------------------------------------------------------------
 # -v / -p win.  Otherwise an existing install keeps the image tag already in
 # .env, so a run that only adds a profile (or turns on SSO) never moves the
-# stack to another train; the 3.3 default applies to a new install.
+# stack to another train; the 3.3 default applies to a new install.  -v alone
+# keeps the Python version in .env.
 ENV_PIN="$(env_value NAUTOBOT_VERSION)"
+if [[ "$ENV_PIN" == *-py* && "$PYTHON_EXPLICIT" != true ]]; then
+    PYTHON_VERSION="${ENV_PIN##*-py}"
+    NAUTOBOT_IMAGE_TAG="${NAUTOBOT_VERSION}-py${PYTHON_VERSION}"
+fi
 if [[ -n "$ENV_PIN" && "$VERSION_EXPLICIT" != true ]]; then
-    if [[ "$ENV_PIN" == *-py* ]]; then
-        NAUTOBOT_VERSION="${ENV_PIN%%-py*}"
-        [[ "$PYTHON_EXPLICIT" == true ]] || PYTHON_VERSION="${ENV_PIN##*-py}"
-    else
-        NAUTOBOT_VERSION="$ENV_PIN"
-    fi
+    NAUTOBOT_VERSION="${ENV_PIN%%-py*}"
     if [[ "$ENV_PIN" != *-py* && "$PYTHON_EXPLICIT" != true ]]; then
         NAUTOBOT_IMAGE_TAG="$ENV_PIN"
     else
@@ -1891,6 +1901,7 @@ elif [[ "$HTTP_STATUS" == "404" ]]; then
     echo "" >&2
     echo "  Check available tags at:" >&2
     echo "    https://hub.docker.com/r/networktocode/nautobot/tags" >&2
+    echo "  Not every Nautobot version has an image for Python ${PYTHON_VERSION}; -p picks another (e.g. -p 3.12)." >&2
     exit 1
 elif docker image inspect "networktocode/nautobot:${NAUTOBOT_IMAGE_TAG}" &>/dev/null; then
     # Offline, proxied or rate-limited: a re-run must not need Docker Hub.
@@ -2192,9 +2203,6 @@ TACACS_AD_BIND_DN=
 TACACS_AD_BIND_PASSWORD=
 TACACS_ADMIN_GROUP=
 TACACS_READONLY_GROUP=
-TACACS_NAUTOBOT_TOKEN=
-TACACS_DEVICE_TAG=tacacs
-TACACS_RENDER_INTERVAL=300
 TACACS_BREAKGLASS_USER=breakglass
 
 ${SSO_ENV_HEADER}
@@ -2348,9 +2356,6 @@ TACACS_AD_BIND_DN=
 TACACS_AD_BIND_PASSWORD=
 TACACS_ADMIN_GROUP=
 TACACS_READONLY_GROUP=
-TACACS_NAUTOBOT_TOKEN=
-TACACS_DEVICE_TAG=tacacs
-TACACS_RENDER_INTERVAL=300
 TACACS_BREAKGLASS_USER=breakglass
 EOF
     echo "  .env: tacacs block appended (default device key generated, 32 chars)"
@@ -2667,7 +2672,7 @@ fi
 if [[ ",${NEW_PROFILES}," == *,tacacs,* ]] \
     && docker volume inspect "${PROJECT_NAME}_nautobot_tacacs" >/dev/null 2>&1 \
     && ! docker volume inspect "${PROJECT_NAME}_nautobot_tacacs_log" >/dev/null 2>&1; then
-    MIGRATION_NOTES+=("New Jobs 'TACACS+: Apply and Report' and 'TACACS+: Show Logs' manage the TACACS+ server from Nautobot.  They need a rebuilt tacacs image ('./setup.sh --build --start', unless this run does that); then see the README, Manage devices from Nautobot.  Tagged devices keep working as they are.")
+    MIGRATION_NOTES+=("New Jobs 'TACACS+: Apply and Report' and 'TACACS+: Show Logs' manage the TACACS+ server from Nautobot.  They need a rebuilt tacacs image ('./setup.sh --build --start', unless this run does that); then see the README, Manage devices from Nautobot.")
 fi
 
 # File Browser is no longer in docker-compose.yml, so Compose would leave an
@@ -2883,7 +2888,7 @@ docker run --rm \
 # helper container (root inside) so no host sudo is needed — same pattern
 # as the volume chown above; on macOS/Docker Desktop it is cosmetic.
 mkdir -p "${SECRETS_HOST_DIR}"
-# ./secrets/tacacs holds the optional TACACS+ per-device key files and is the
+# ./secrets/tacacs holds the TACACS+ break-glass hash and an optional AD CA, and is the
 # bind SOURCE for the tacacs service's scoped, read-only /secrets/tacacs mount
 # — create it now so Compose doesn't materialise a root-owned empty dir on
 # first `up`.
@@ -3320,36 +3325,6 @@ if [[ ",${NEW_PROFILES}," == *,answer-service,* ]]; then
         echo "  Media forge disabled (ANSWER_ADMIN_ENABLED=false; the admin token and"
         echo "    secrets file are kept — remove them manually if you want them gone)."
         echo "    Apply with: docker compose up -d"
-    fi
-fi
-
-# ---------------------------------------------------------------------------
-# TACACS+ renderer token — only when its profile is enabled.  Same lab-tier
-# convention as ANSWER_NAUTOBOT_TOKEN above: default to the superuser API
-# token from this same .env so the Nautobot->tac_plus-ng render loop activates
-# without a manual step.  Without a token the daemon still runs fine (static
-# seed config; renderer idle), so the non-lab message is a note, not a warning.
-# ---------------------------------------------------------------------------
-if [[ ",${NEW_PROFILES}," == *,tacacs,* ]]; then
-    if [[ -z "$(env_value TACACS_NAUTOBOT_TOKEN)" ]]; then
-        TAC_TIER="$(env_value NAUTOBOT_ENV)"
-        TAC_SU_TOKEN="$(env_value NAUTOBOT_SUPERUSER_API_TOKEN)"
-        if [[ "${TAC_TIER:-lab}" == "lab" && -n "$TAC_SU_TOKEN" ]]; then
-            if grep -qE '^TACACS_NAUTOBOT_TOKEN=' "$ENV_FILE"; then
-                set_env_var TACACS_NAUTOBOT_TOKEN "$TAC_SU_TOKEN"
-            else
-                printf '\nTACACS_NAUTOBOT_TOKEN=%s\n' "$TAC_SU_TOKEN" >> "$ENV_FILE"
-            fi
-            echo ""
-            echo "  TACACS_NAUTOBOT_TOKEN defaulted to the superuser API token (lab tier) —"
-            echo "    the render loop will sync tagged devices from Nautobot.  For"
-            echo "    staging/production, replace it with a scoped read-only token."
-            echo "    A running tacacs container picks this up on: docker compose up -d tacacs"
-        else
-            echo ""
-            echo "  Note: TACACS_NAUTOBOT_TOKEN is unset (tier '${TAC_TIER:-lab}') — the TACACS+"
-            echo "        daemon serves its static seed config until you set a token in .env."
-        fi
     fi
 fi
 

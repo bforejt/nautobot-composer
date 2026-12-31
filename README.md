@@ -28,7 +28,8 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - **After the pull:** the first `docker compose up -d` recreates the Nautobot, database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data is kept). Login cookies are HTTPS-only.
 > - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, and GitLab is pinned to the version you run.
 > - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
-> - **TACACS+:** devices not turned on for TACACS+ in Nautobot (the *TACACS+ enabled* checkbox, or the tag `tacacs`) are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login. The new Jobs, `--ca` and the short key setting need that image too: `./setup.sh --build --start`.
+> - **TACACS+:** devices not turned on for TACACS+ in Nautobot (the *TACACS+ enabled* checkbox) are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login. The new Jobs, `--ca` and the short key setting need that image too: `./setup.sh --build --start`.
+> - **Python 3.14** is the default for a new install on Nautobot 3.1 or later. Existing installs keep the version they have until you [change it](#change-the-python-version).
 > - **Golden Config** logs in with the device's Secrets Group (access type Generic); `NAPALM_*` from `.env` is only for what the group doesn't have, and for devices without a group.
 > - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
 > - **`reset.sh`** refuses to touch volumes that belong to another checkout.
@@ -39,7 +40,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 
 | Component | Image | Purpose |
 |-----------|-------|---------|
-| **Nautobot** | Custom (based on `networktocode/nautobot:3.3-py3.12`) | Web UI, REST/GraphQL API, application server |
+| **Nautobot** | Custom (based on `networktocode/nautobot:3.3-py3.14`) | Web UI, REST/GraphQL API, application server |
 | **Celery Worker** | Same custom image | Background task execution (jobs, webhooks, Git sync) |
 | **Celery Beat** | Same custom image | Scheduled task orchestration |
 | **PostgreSQL 17** | `postgres:17-alpine` | Primary relational database |
@@ -101,7 +102,7 @@ The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 sta
 | `-h`, `--help` | Show the help |
 | **Version** | |
 | `-v`, `--version VERSION` | Nautobot version, such as `3.3` or `2.4` (*build*) |
-| `-p`, `--python VERSION` | Python version of the Nautobot image, such as `3.12` (*build*) |
+| `-p`, `--python VERSION` | [Python version](#change-the-python-version) of the Nautobot image, such as `3.14` (*build*) |
 | `--upgrade[=X.Y.Z]` | [Patch upgrade](#upgrade-nautobot-patch-release) of a running stack, with a backup. Add `--dry-run` to only see the plan |
 | **Certificates** (each runs on its own) | |
 | `--cert [CERT KEY]` | Install your [web certificate](#web-tls-certificate). Without files: check and apply the pair in `certs/` |
@@ -170,7 +171,7 @@ nautobot-composer/
 ├── tacacs/                   # TACACS+ server config (profile: tacacs)
 │   ├── Dockerfile            #   tac_plus-ng built from a pinned commit + AD/MAVIS backend
 │   ├── render.py             #   Nautobot -> tac_plus-ng config renderer (-P validate, SIGHUP)
-│   ├── entrypoint.py         #   supervises the daemon + render loop
+│   ├── entrypoint.py         #   supervises the daemon, applies the Job's device list
 │   ├── jobs/                 #   Apply and Report, Show Logs Jobs (bind-mounted into the Jobs directory)
 │   ├── healthcheck.py        #   TCP/49 liveness probe
 │   ├── troubleshoot.sh       #   Finds out why AD logins fail (run it on the host)
@@ -273,7 +274,7 @@ All sensitive and deployment-specific values live in `.env`. See `env.example` f
 |----------|---------|
 | `NAUTOBOT_ENV` | Deployment tier — `lab` (default), `staging`, or `production`. Gates destructive operations (`reset.sh`, `load-test-data.sh`, `restore.sh`). See [Environment tier guard](#environment-tier-guard). |
 | `COMPOSE_PROFILES` | Comma-separated opt-in add-ons (`gitlab`, `firmware`, `answer-service`, `tacacs`) activated for every `docker compose` command in this directory — the persistent switch that makes add-ons start on `up -d`, after reboots, and via the systemd unit. Manage with `setup.sh --with-<profile>` / `--without-<profile>`. |
-| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.12`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>`. |
+| `NAUTOBOT_VERSION` | Image tag for `networktocode/nautobot` (e.g. `3.3-py3.14`). Read at build time as a docker compose build-arg; set or changed via `setup.sh -v <version>` and `-p <python>`. |
 | `NAUTOBOT_APPS` | [Optional apps](#optional-apps) in the image, e.g. `secrets-aws`. Set with `setup.sh --with-apps=` / `--without-apps=` |
 | `NAUTOBOT_SECRET_KEY` | Django secret key (required, generate unique per deployment) |
 | `NAUTOBOT_ALLOWED_HOSTS` | Hostnames/IPs allowed to reach Nautobot, comma- or space-separated. Unless `*`, the stack's own names (`localhost`, `127.0.0.1`, `nautobot`) are added automatically, so the healthcheck and add-ons keep working |
@@ -509,7 +510,7 @@ Also new in this version, whether or not you re-run `setup.sh`:
 - **Golden Config uses Secrets Groups.** Its jobs, and Device Onboarding's **Sync Network Data**, used only `NAPALM_USERNAME` and `NAPALM_PASSWORD` from `.env`. They now use the device's Secrets Group first (access type Generic), so check that the login in it works. One secret that can't be read stops the whole run, for the Intended and Compliance jobs too. Devices without a group still use `.env`. See [Device credentials](#device-credentials).
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
-- **TACACS+ from Nautobot, `--ca` and the short key setting** need the rebuilt TACACS+ image, and the Jobs also new Nautobot containers: `./setup.sh --build --start` does both. Devices with the `tacacs` tag and a CA in `secrets/tacacs/ad-ca.pem` keep working.
+- **TACACS+ from Nautobot, `--ca` and the short key setting** need the rebuilt TACACS+ image, and the Jobs also new Nautobot containers: `./setup.sh --build --start` does both. A CA in `secrets/tacacs/ad-ca.pem` keeps working.
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
 - **Valkey evicts only cached data** when it reaches `REDIS_MAXMEMORY` (`volatile-lru`, was `allkeys-lru`), never queued jobs.
 - **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
@@ -545,6 +546,17 @@ It does not touch GitLab (it has its own required upgrade path and isn't in `bac
 Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v` names a different train, or SSO is on and the cached image is older than SSO needs. So a floating train such as `3.3` stays on whatever patch was first pulled until you run `--upgrade`.
 
 `setup.sh` runs Compose with the same files a plain `docker compose` here uses, so a `docker-compose.override.yml` (such as the production Caddy overlay) applies to `--start` and `--upgrade` too.
+
+### Change the Python version
+
+A new install gets Python 3.14 on Nautobot 3.1 or later, the version the official Nautobot image uses by default, and Python 3.12 on older ones. An existing install keeps the version in `.env`, also with `-v` and `--upgrade`. To move it:
+
+```bash
+./backup.sh
+./setup.sh -p 3.14 --build --start --wait
+```
+
+This rebuilds the image and restarts Nautobot. Your own Jobs and the ones from Git repositories then run on the new Python too, so try them. To go back, run the same command with `-p 3.12`. Not every Nautobot version has an image for every Python version (2.4 has none newer than 3.12); `setup.sh` stops if there is none.
 
 ### Upgrade Nautobot (major version, e.g. 2.x → 3.x)
 
@@ -1126,7 +1138,7 @@ Nautobot is the single **authoring surface** for the slow-moving data (which dev
 
 | Failure | Behavior |
 |---|---|
-| **Nautobot unreachable** | The server keeps the last device list and its keys. Device logins are unaffected — your source of truth is never in the login path. The server never waits for Nautobot to start; after its own start it asks every 15 seconds until Nautobot answers. |
+| **Nautobot unreachable** | The server keeps the last device list and its keys. Device logins are unaffected — your source of truth is never in the login path. It never asks Nautobot for anything: the Job brings the list. |
 | **Active Directory unreachable** | MAVIS answers within about a second, and the rendered `authentication fallback = deny` turns that into a TACACS **ERROR** for interactive (ASCII) logins, so IOS-style method lists fall through to `local` (ship the lockout-safe config below). PAP requests get **FAIL** instead (hardcoded upstream), so PAP-only clients can't fall back; the server-side break-glass user still works for them. |
 | **AD *and* Nautobot both down** | The server-side **break-glass** local admin (below) still authenticates against a local crypt hash — AD is never consulted for it — so you keep a priv-15 login even in a total-outage without relying on each device's own `local` fallback. |
 | **Bad/invalid render** | `tac_plus-ng -P` rejects the candidate; the daemon never loads a broken config. |
@@ -1174,11 +1186,9 @@ For each device: give it a primary IPv4 (the address its TACACS+ traffic comes f
 
 - **Nothing changes on the server until the Job runs**, also when you disable, re-address or delete a device or change a Secret's value. Run it after your changes, or schedule it.
 - **Changing a key:** choose another Secret, or change the Secret's value, then run the Job and change the key on the device. In between, the device can't use TACACS+ and falls back to its local login.
-- **If a Secret can't be read**, the Job reports it and the server keeps the last key it had for that device. Without one, the device isn't served, unless it still has the older tag (below).
+- **If a Secret can't be read**, the Job reports it and the server keeps the last key it had for that device. Without one, the device isn't served.
 - **Permissions:** whoever may edit devices decides which ones can use the server. Whoever may edit a Secret can also choose its devices. Show Logs writes user names and commands into its Job Result, which stays in Nautobot until you delete it, readable by everyone who may view job results. Commands can include keys and passwords that someone typed in configuration mode.
 - **Docker Desktop** hides the devices' addresses from the server. There every device needs `TACACS_DEFAULT_KEY`, and the Secrets chosen above have no effect.
-
-The older way still works: devices with the tag `tacacs` are served with the key in `./secrets/tacacs/<device-name>.key`, or else `TACACS_DEFAULT_KEY`. The server looks for them every 5 minutes. A device that has both uses its Secret.
 
 ### A device can't log in, or the log is empty
 
@@ -1210,18 +1220,16 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_AD_TLS_ALLOW_SHORT_KEY` | `true` accepts 1024-bit RSA keys, in the DC certificate and in its CAs, and 1024-bit keys in the key exchange (default `false`: 2048 bits or more). The CA and the name are still checked, and SHA-1 signatures refused. Only until the certificate is reissued. |
 | `TACACS_ADMIN_GROUP` / `TACACS_READONLY_GROUP` | AD group names mapped to priv-15 / priv-1. |
 | `TACACS_BREAKGLASS_USER` | Username of the server-side break-glass local admin (default `breakglass`; see below). Its password hash lives in `./secrets/tacacs/breakglass.hash`, **not** `.env`. |
-| `TACACS_NAUTOBOT_TOKEN` | Nautobot API token for looking up tagged devices (read-only access is enough, but it must see all of them). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ tagged devices only change when **TACACS+: Apply and Report** runs. |
-| `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve the older way, without the custom field and the relationship. |
-| `TACACS_DEFAULT_KEY` | Shared key of the *tagged* devices without their own `./secrets/tacacs/<device-name>.key` (32 chars, generated by setup.sh). Never used for a device with `tacacs_enabled` and a Secret. |
+| `TACACS_DEFAULT_KEY` | Key of the catch-all client below (32 chars, generated by setup.sh). A device gets it only if you choose a Secret that has it. |
 | `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only the devices from Nautobot (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
 
-Look up tagged devices now instead of waiting for `TACACS_RENDER_INTERVAL`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot` (preview with `--dry-run`).
+See the configuration the server makes from its device list and `.env`: `docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --dry-run`. The output contains the devices' keys.
 
 ### Break-glass local admin
 
 A single **local** priv-15 account that authenticates on the server against a crypt hash — AD/MAVIS is **never consulted** for this username (per-username routing, not a fall-back), so it works even when Active Directory *and* Nautobot are both down. `setup.sh --with-tacacs` generates it automatically: a random password (printed once), hashed with `openssl passwd -6`, stored as `./secrets/tacacs/breakglass.hash`. The renderer emits it into every config — the seed included — so it's live from first boot.
 
-- **Why a file, not `.env`:** a SHA-512 crypt hash (`$6$…`) is full of `$`, which Docker Compose treats as `${variable}` interpolation and would silently mangle. Only the (dollar-free) `TACACS_BREAKGLASS_USER` lives in `.env`; the hash lives in `./secrets/tacacs/`, alongside the per-device keys.
+- **Why a file, not `.env`:** a SHA-512 crypt hash (`$6$…`) is full of `$`, which Docker Compose treats as `${variable}` interpolation and would silently mangle. Only the (dollar-free) `TACACS_BREAKGLASS_USER` lives in `.env`; the hash lives in `./secrets/tacacs/`.
 - **Change or replace a lost password:** the current one can't be read back, because only its hash is stored. Set a new one, with the TACACS+ container running:
 
   ```bash
@@ -1230,7 +1238,7 @@ A single **local** priv-15 account that authenticates on the server against a cr
 
   The new password replaces the old one within about 10 seconds, without a restart. If the server can't take it over, the script says so and the **old** password stays valid.
 
-- **Disable it:** delete `./secrets/tacacs/breakglass.hash` and re-render — no hash file, no break-glass user.
+- **Disable it:** delete `./secrets/tacacs/breakglass.hash`, then `docker compose restart tacacs`. No hash file, no break-glass user.
 - **Security trade-off:** this is a *standing* credential, always accepted, not one that only unlocks when AD is down. That's the point (total-outage access), but treat the printed password like a root password: store it in your password manager, and it never leaves the server as anything but a one-way hash. It complements — doesn't replace — each device's own `local` fallback (below): this one lives on the TACACS+ server, so it's shared across every device instead of a separate secret per box.
 
 ### Cisco IOS-XE — lockout-safe config
@@ -1267,10 +1275,9 @@ Validate from the device with `test aaa group TACGRP <user> <pass> legacy`, whic
 ### Notes & caveats
 
 - **TLS:** classic TACACS+ obfuscation is *not* encryption (RFC 8907 §10.1) — deploy on an isolated management network. TACACS+-over-TLS-1.3 (RFC 9887) exists and IOS-XE supports it from 17.18.1, but with early-field interop caveats; it's a later opt-in, not the default here.
-- **Deleting the device tag** (rather than untagging devices) removes all tagged devices from the server, except those with `tacacs_enabled` and a Secret.
-- **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, keys of tagged devices) and the Secrets' own files in `./secrets/`. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
+- **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, AD CA) and the Secrets' own files in `./secrets/`. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
 - **Updating from the custom field `tacacs_secret`:** older versions read the Secret's name from a custom field. Create the relationship, choose each device's Secret there, delete the custom field, and run **TACACS+: Apply and Report**. Until then the server keeps the keys it has.
-- **Updating from before the Jobs:** older log files stay in the `nautobot_tacacs` volume, where Show Logs doesn't see them. Tagged devices keep working.
+- **Updating from before the Jobs:** older log files stay in the `nautobot_tacacs` volume, where Show Logs doesn't see them.
 - **Reset:** `./reset.sh` removes the container, both volumes, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
 
 ## Entra ID SSO (Optional)
@@ -1453,6 +1460,21 @@ vim requirements-3.x.txt
 docker compose build
 docker compose up -d
 ```
+
+### "Job code for this job is not currently installed or loadable"
+
+Nautobot knows the Job, but the web container can't load its code. For the project's own Jobs (**TACACS+** and **Firmware**), this repairs the file permissions, and recreates the containers if a setting or folder was missing:
+
+```bash
+./setup.sh --build --start
+```
+
+Usual causes:
+
+- **The file isn't readable.** On a server with a strict `umask`, `git pull` writes files that only your user can read, but Nautobot runs as another user. Run `setup.sh` after a pull. This must print the file's text, not "Permission denied": `docker compose exec nautobot head -3 /opt/nautobot/jobs/composer_tacacs/__init__.py`
+- **The container is older than the setting.** The TACACS+ Jobs need `tacacs` in the output of `docker compose exec nautobot printenv COMPOSE_PROFILES` (the firmware Jobs need `firmware`).
+
+If neither is it, `docker compose logs nautobot | grep "Unable to load module"` shows the error.
 
 ### TACACS+: every AD login fails with "No answer from LDAP backend."
 

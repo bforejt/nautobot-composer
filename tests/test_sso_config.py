@@ -4,7 +4,7 @@ They need nautobot and social-core, so run them inside the Nautobot image,
 e.g. from the repository root:
 
     docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python \
-        networktocode/nautobot:3.3-py3.12 -m unittest discover -s tests -v
+        networktocode/nautobot:3.3-py3.14 -m unittest discover -s tests -v
 
 No database or running stack is needed: each test executes nautobot_config.py
 afresh with a controlled environment and Nautobot version.

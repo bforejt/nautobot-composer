@@ -33,7 +33,7 @@ ENABLED = "tacacs_enabled"
 SECRET = "tacacs_secret"
 # The same rule as valid_key() in tacacs/render.py.
 KEY_RE = re.compile(r"[\x21-\x7e]{1,255}")
-WAIT = 60  # seconds for the server to answer; it may be in a 15 s query to Nautobot
+WAIT = 60  # seconds for the server to answer
 
 
 def code(text):
@@ -133,26 +133,22 @@ class TacacsApply(Job):
         # Every device, whoever runs the Job: the server must not lose one because this user can't see it.
         chosen = Device.objects.filter(_custom_field_data__tacacs_enabled=True)
         secrets = related_secrets(chosen)
-        tag = os.environ.get("TACACS_DEVICE_TAG", "").strip() or "tacacs"
-        lists = {"tagged": [], "enabled": []}
-        devices, reasons = {}, {}
-        for source, found in (("tagged", Device.objects.filter(tags__name=tag)), ("enabled", chosen)):
-            for device in found.select_related("primary_ip4"):
-                pk = str(device.pk)
-                devices[pk] = device
-                if not device.name:
-                    reasons[pk] = "it has no name"
-                elif not device.primary_ip4:
-                    reasons[pk] = "it has no primary IPv4 address"
-                else:
-                    entry = {"id": pk, "name": device.name, "address": device.primary_ip4.host}
-                    if source == "enabled":
-                        entry["secret"], entry["key"], problem = secret_key(device, secrets.get(device.pk))
-                        if problem:
-                            reasons[pk] = problem
-                    lists[source].append(entry)
+        enabled, devices, reasons = [], {}, {}
+        for device in chosen.select_related("primary_ip4"):
+            pk = str(device.pk)
+            devices[pk] = device
+            if not device.name:
+                reasons[pk] = "it has no name"
+            elif not device.primary_ip4:
+                reasons[pk] = "it has no primary IPv4 address"
+            else:
+                secret, key, problem = secret_key(device, secrets.get(device.pk))
+                if problem:
+                    reasons[pk] = problem
+                entry = {"id": pk, "name": device.name, "address": device.primary_ip4.host}
+                enabled.append({**entry, "secret": secret, "key": key})
 
-        status = self.deliver(lists)
+        status = self.deliver(enabled)
         if not status["ok"]:
             message = "The server refused the new configuration and keeps the last: see 'docker compose logs tacacs'."
             self.logger.error("%s", message)
@@ -176,14 +172,14 @@ class TacacsApply(Job):
         if problem:
             state = f"still served, {source}" if origin else "not served"
             self.logger.error("%s: %s; %s.", code(device.name), problem, state, extra=extra)
-        elif not origin:  # a second run replaced this one's lists
+        elif not origin:  # a second run replaced this one's list
             self.logger.warning("%s: not in the server's list; run this Job again.", code(device.name), extra=extra)
         else:
             address = code(device.primary_ip4.host)
             self.logger.info("%s: served at %s, %s.", code(device.name), address, source, extra=extra)
 
-    def deliver(self, lists):
-        """Leave the lists, with the keys, for tacacs/render.py; return its status.json."""
+    def deliver(self, enabled):
+        """Leave the list, with the keys, for tacacs/render.py; return its status.json."""
         request = SHARED / "request"
         run = time.time_ns()
         temp = None
@@ -191,7 +187,7 @@ class TacacsApply(Job):
         try:
             handle, temp = tempfile.mkstemp(prefix=".devices-", dir=request)  # mode 0600
             with os.fdopen(handle, "w") as file:
-                json.dump({"id": run, **lists}, file)
+                json.dump({"id": run, "enabled": enabled}, file)
             os.replace(temp, request / "devices.json")
             for _ in range(WAIT):
                 time.sleep(1)
@@ -199,13 +195,13 @@ class TacacsApply(Job):
                     status = json.loads((SHARED / "status.json").read_text())
                 except (OSError, ValueError):
                     continue
-                if status["id"] >= run:  # a later run's lists are newer than ours
+                if status["id"] >= run:  # a later run's list is newer than ours
                     answered = True
                     return status
         except OSError as exc:
             self.logger.error("Can't write to the TACACS+ server's volume (%s).", type(exc).__name__)
         finally:
-            # They hold keys.  After an answer, devices.json could only be another run's.
+            # It holds keys.  After an answer, devices.json could only be another run's.
             for path in (temp, None if answered else request / "devices.json"):
                 if path:
                     with contextlib.suppress(OSError):

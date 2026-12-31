@@ -3,8 +3,9 @@
 
 One container, two responsibilities, one process tree:
   * run tac_plus-ng in the foreground (spawnd `background = no`)
-  * run the Nautobot render loop, which validates every candidate config
-    with `tac_plus-ng -P` and SIGHUPs the daemon only on a good change
+  * render the devices from the Job "TACACS+: Apply and Report", validate
+    every candidate config with `tac_plus-ng -P` and SIGHUP the daemon only
+    on a good change
 
 The renderer lives in-container (not a sidecar) deliberately: SIGHUP and -P
 validation both need the daemon's binary and PID namespace, and sharing those
@@ -13,8 +14,7 @@ across containers costs more machinery than it saves.
 Availability contract: the daemon never waits for Nautobot.  Boot order is
 last-good config if present, else a freshly rendered seed (empty inventory —
 accepts only the loopback healthcheck user).  Renders that fail leave the
-last-good config serving.  Until Nautobot first answers, the render loop asks
-every 15 seconds.
+last-good config serving.
 """
 
 import os
@@ -225,14 +225,7 @@ def probe_ad_tls(kwargs):
 
 
 def render_loop(get_pid):
-    interval = max(30, _int_env("TACACS_RENDER_INTERVAL", 300))
-    have_token = bool(os.environ.get("TACACS_NAUTOBOT_TOKEN", "").strip())
-    if have_token:
-        log(f"render loop active — reconciling with Nautobot every {interval}s")
-    else:
-        log("TACACS_NAUTOBOT_TOKEN unset — tagged devices are not looked up; devices "
-            "come only from the Job 'TACACS+: Apply and Report'")
-    started = last = time.monotonic()
+    last = time.monotonic()
     while True:
         time.sleep(2)
         try:
@@ -240,14 +233,9 @@ def render_loop(get_pid):
             if delivery:
                 log("applying the devices from the Job 'TACACS+: Apply and Report'")
                 render.render_once(get_pid(), delivery)
-            # After a start Nautobot may take minutes longer than this container.
-            waiting = have_token and not render.nautobot_answered and time.monotonic() - started < 1200
-            if time.monotonic() - last < (15 if waiting else interval):
-                continue
-            last = time.monotonic()
-            prune_logs()
-            if have_token:
-                render.render_once(get_pid())
+            if time.monotonic() - last >= 300:
+                last = time.monotonic()
+                prune_logs()
         except Exception as exc:  # never let the loop die and go silently stale
             log(f"render/prune cycle crashed ({exc}) — will retry")
 
@@ -269,7 +257,7 @@ def main():
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
 
-    # Devices without their own key file use the shared default key; an
+    # The catch-all client (TACACS_OPEN_DEFAULT) uses the shared default key; an
     # empty one would render 'key = ""', i.e. unencrypted TACACS+.  Compose
     # can't require it (that would break every stack without this add-on),
     # so refuse here.
@@ -289,10 +277,9 @@ def main():
     os.mkdir(request)
     os.chmod(request, 0o1777)
 
-    # First boot: materialise a config before the daemon starts.  With
-    # Nautobot reachable this is already the real inventory; otherwise it is
-    # the safe seed (healthcheck user only).  A failed (or crashed) render
-    # with an existing last-good config is fine — we serve last-good.
+    # First boot: materialise a config before the daemon starts: the last
+    # device list, or the safe seed (healthcheck user only).  A failed (or
+    # crashed) render with an existing last-good config is fine — we serve last-good.
     try:
         ok = render.render_once(None)
     except Exception as exc:

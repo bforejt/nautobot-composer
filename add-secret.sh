@@ -160,12 +160,12 @@ chmod 640 "$TARGET" 2>/dev/null || \
 echo "${ACTION}: ${TARGET}  (mode 640, group ${NAUTOBOT_GID})"
 echo
 if [[ "$BREAKGLASS" == true ]]; then
-    # The renderer keeps the last config, and still reports success, while
-    # Nautobot is unreachable: check that the new hash is really in there.
+    # The renderer can keep the last config and still report success (it logs
+    # why): check that the new hash is really in there.
     tacacs_exec python3 /usr/local/lib/tacacs/render.py --oneshot </dev/null || true
     if ! tacacs_exec grep -qFf /secrets/tacacs/breakglass.hash /var/lib/tac_plus-ng/current.cfg </dev/null; then
         echo "WARNING: the new password is saved but NOT active: the server still uses the old" >&2
-        echo "         one.  Is Nautobot running?  The server retries by itself; to retry now:" >&2
+        echo "         one, for the reason above.  When that is solved, activate it with:" >&2
         echo "         docker compose exec tacacs python3 /usr/local/lib/tacacs/render.py --oneshot" >&2
         exit 1
     fi

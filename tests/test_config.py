@@ -3,7 +3,7 @@
 Run inside the Nautobot image, like tests/test_sso_config.py:
 
     docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python \
-        networktocode/nautobot:3.3-py3.12 -m unittest discover -s tests -v
+        networktocode/nautobot:3.3-py3.14 -m unittest discover -s tests -v
 """
 
 import importlib.util

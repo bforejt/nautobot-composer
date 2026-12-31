@@ -73,9 +73,7 @@ class RendererTest(unittest.TestCase):
         self.valid = True
         self.render.validate = self.validate
         clean = {key: value for key, value in os.environ.items() if not key.startswith("TACACS_")}
-        env = mock.patch.dict(
-            os.environ, {**clean, "TACACS_DEFAULT_KEY": "default", "TACACS_NAUTOBOT_TOKEN": "t"}, clear=True
-        )
+        env = mock.patch.dict(os.environ, {**clean, "TACACS_DEFAULT_KEY": "default"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
         self.output = io.StringIO()
@@ -93,48 +91,24 @@ class RendererTest(unittest.TestCase):
     def config(self):
         return (self.state / "current.cfg").read_text()
 
-    def run_once(self, tagged=None, delivery=None):
-        self.render.fetch_devices = lambda: tagged
-        return self.render.render_once(delivery=delivery)
-
-    def deliver(self, *found, tagged=(), run=1):
-        self.assertTrue(self.run_once(delivery={"id": run, "tagged": list(tagged), "enabled": list(found)}))
+    def deliver(self, *found):
+        self.assertTrue(self.render.render_once(delivery={"id": 1, "enabled": list(found)}))
         return json.loads((self.state / "log/status.json").read_text())
 
-    def test_first_start_after_the_update_keeps_the_config(self):
-        (self.state / "current.cfg").write_text("from before")
-        self.assertTrue(self.run_once(None))
-        self.assertEqual(self.config(), "from before")
-        self.run_once([device("1")])
-        self.assertIn("device sw-1 {", self.config())
-
-    def test_lists_survive_a_nautobot_outage(self):
-        self.deliver(enabled("1"), tagged=[device("2", "192.0.2.2")])
+    def test_a_restart_keeps_the_devices(self):
+        self.deliver(enabled("1"), enabled("2", "192.0.2.2", key=None))
         os.environ["TACACS_OPEN_DEFAULT"] = "true"
-        self.run_once(None)
-        for text in ("device sw-1 {", "device sw-2 {", "device world {"):
-            self.assertIn(text, self.config())
-        self.run_once([])  # the tag is gone: that does not touch an enabled device
+        self.assertTrue(self.render.render_once())
         self.assertIn("device sw-1 {", self.config())
-        self.assertNotIn("device sw-2 {", self.config())
+        self.assertIn("device world {", self.config())
+        self.assertNotIn("sw-2", self.config())  # its Secret never gave a key
 
     def test_damaged_list_keeps_the_config(self):
         self.deliver(enabled("1"))
         (self.state / "inventory.json").write_text("")
-        self.assertTrue(self.run_once([]))
+        self.assertTrue(self.render.render_once())
         self.assertIn(KEY, self.config())
         self.assertEqual(self.deliver(enabled("1"))["served"], {"1": "secret a"})
-
-    def test_which_key(self):
-        (self.state / "secrets/sw-3.key").write_text("own")
-        tagged = [device(pk, f"192.0.2.{pk}") for pk in "1234"]
-        status = self.deliver(enabled("1"), enabled("2", "192.0.2.2", key=None), tagged=tagged)
-        origins = {"1": "secret a", "2": "default key", "3": "key file", "4": "default key"}
-        self.assertEqual(status["served"], origins)
-        # Without the tag, a device whose Secret never worked is not served.
-        status = self.deliver(enabled("2", "192.0.2.2", key=None))
-        self.assertEqual(status["served"], {})
-        self.assertNotIn('"default"', self.config())
 
     def test_last_key_is_kept(self):
         self.deliver(enabled("1"))
@@ -148,7 +122,7 @@ class RendererTest(unittest.TestCase):
         self.deliver(enabled("1"))
         before = (self.state / "inventory.json").read_text()
         self.valid = False
-        self.assertFalse(self.run_once(delivery={"id": 2, "tagged": [], "enabled": []}))
+        self.assertFalse(self.render.render_once(delivery={"id": 2, "enabled": []}))
         self.assertIn(KEY, self.config())
         self.assertEqual((self.state / "inventory.json").read_text(), before)
         self.assertFalse(json.loads((self.state / "log/status.json").read_text())["ok"])
@@ -173,7 +147,7 @@ class RendererTest(unittest.TestCase):
 
     def test_take_delivery(self):
         path = self.state / "log/request/devices.json"
-        good = {"id": 1, "tagged": [device("1")], "enabled": [enabled("2"), enabled("3", key=None)]}
+        good = {"id": 1, "enabled": [enabled("2"), enabled("3", key=None)]}
         path.write_text(json.dumps(good))
         self.assertEqual(self.render.take_delivery(), good)
         self.assertIsNone(self.render.take_delivery())
@@ -184,7 +158,7 @@ class RendererTest(unittest.TestCase):
             "{}",
             "[" * 100000,
             json.dumps({**good, "id": "1"}),
-            json.dumps({**good, "tagged": None}),
+            json.dumps({**good, "enabled": None}),
             json.dumps({**good, "enabled": [device("1")]}),
             json.dumps({**good, "enabled": [enabled("1", address="192.0.2.1 }")]}),
             *(
@@ -283,7 +257,7 @@ class JobsTest(unittest.TestCase):
         job = self.jobs.TacacsApply()
         job.logger = mock.Mock()
         with mock.patch.object(self.jobs.time, "sleep"), self.assertRaisesRegex(RuntimeError, "did not answer"):
-            job.deliver({"tagged": [], "enabled": [enabled("1")]})
+            job.deliver([enabled("1")])
         self.assertEqual(os.listdir(self.jobs.SHARED / "request"), [])
 
     def write(self, folder, *lines):

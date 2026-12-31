@@ -5,14 +5,14 @@
 # the "#@<name>" lines in requirements-*.x.txt, the Dockerfile's pip step or
 # OPTIONAL_APPS:
 #
-#   ./tests/optional-apps.sh [IMAGE_TAG]      (default 3.3-py3.12; also try 2.4-py3.12)
+#   ./tests/optional-apps.sh [IMAGE_TAG]      (default 3.3-py3.14; also try 2.4-py3.12)
 #
 # Needs docker and internet access.  It builds its own image, named $NAME,
 # and removes it at the end; a running stack is not touched.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-TAG="${1:-3.3-py3.12}"
+TAG="${1:-3.3-py3.14}"
 NAME="${NAME:-optional-apps-test}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
