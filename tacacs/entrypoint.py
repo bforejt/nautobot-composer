@@ -73,6 +73,7 @@ def prune_logs():
 
 
 CA_FILE_DEFAULT = "/secrets/tacacs/ad-ca.pem"
+ORG_CA_FILE = "/certs/ca/org-ca.pem"  # ./setup.sh --ca FILE
 
 
 def ad_tls_kwargs():
@@ -102,8 +103,10 @@ def ad_tls_kwargs():
         kwargs["ca_certs_file"] = ca
     elif os.path.isfile(CA_FILE_DEFAULT):
         kwargs["ca_certs_file"] = CA_FILE_DEFAULT
+    elif os.path.isfile(ORG_CA_FILE):
+        kwargs["ca_certs_file"] = ORG_CA_FILE
     else:
-        log(f"no AD CA file ({CA_FILE_DEFAULT} absent, TACACS_AD_CA_FILE unset): "
+        log(f"no CA file ({ORG_CA_FILE} and {CA_FILE_DEFAULT} absent, TACACS_AD_CA_FILE unset): "
             "trusting the system CA store only")
     names = []
     for n in os.environ.get("TACACS_AD_TLS_NAME", "").split():

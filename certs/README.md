@@ -29,5 +29,7 @@ serves the new certificate. No rebuild is needed. See the main README,
 Files already placed here by hand: `./setup.sh --cert` (no files) checks and
 applies them.
 
-Everything in this directory except this README is git-ignored — private keys
+`ca/` holds your organization's CA (`./setup.sh --ca FILE`), see its README.
+
+Everything in this directory except the READMEs is git-ignored — private keys
 and certificates are never committed.

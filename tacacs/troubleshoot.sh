@@ -144,11 +144,12 @@ if not any(groups.values()):
 with contextlib.redirect_stdout(io.StringIO()):
     tls = runpy.run_path("/usr/local/bin/tacacs-entrypoint.py")["configure_ad_tls"]()
 verify = tls is not None
+ca_file = (tls or {}).get("ca_certs_file", "the system's CAs")
 try:
     tls = ldap3.Tls(**(tls or {"validate": ssl.CERT_NONE}))
 except Exception:
     stop(f"TACACS_AD_CA_FILE={env.get('TACACS_AD_CA_FILE')} doesn't exist in the container.",
-         "The host's ./secrets/tacacs/ is /secrets/tacacs/ there.")
+         "The host's ./secrets/tacacs/ is /secrets/tacacs/ there, and ./certs/ca/ is /certs/ca/.")
 
 # -- connection ---------------------------------------------------------------
 def certificate(host, port):
@@ -199,16 +200,16 @@ def connect(url):
             text = re.sub(r"^.*verify failed: | \(_ssl.*$", "", text).strip("()\"', ")
             warn(f"{url}: the certificate is refused: {text}",
                  *certificate(server.host, server.port),
-                 "If it isn't trusted, save the AD root CA (PEM) as ./secrets/tacacs/ad-ca.pem and run",
-                 "'docker compose restart tacacs'.  In a lab, TACACS_AD_TLS_VERIFY=false skips the check.")
+                 f"Checked with: {ca_file}",
+                 "If its CA isn't in there, install your organization's root CA:  ./setup.sh --ca FILE",
+                 "In a lab, TACACS_AD_TLS_VERIFY=false skips the check.")
         elif "match any name" in text:
             warn(f"{url}: the certificate is for another name.",
                  *certificate(server.host, server.port),
                  "Use a name from the certificate in TACACS_AD_URLS, or set TACACS_AD_TLS_NAME to it.")
         elif "NO_CERTIFICATE" in text or "PEM" in text:
-            warn("The CA file is not a PEM certificate.  Windows often exports DER; convert it:",
-                 "openssl x509 -inform DER -in ca.cer -out ./secrets/tacacs/ad-ca.pem",
-                 "docker compose restart tacacs")
+            warn(f"The CA file is not a PEM certificate: {ca_file}",
+                 "Remove it and install the CA with  ./setup.sh --ca FILE  which converts it.")
         else:
             warn(f"{url}: the port is open, but there is no TLS: {text}",
                  "Has the domain controller a certificate for LDAPS?")

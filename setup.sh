@@ -46,6 +46,8 @@ CERT_MODE=false
 CERT_SRC=""
 CERT_KEY_SRC=""
 CERT_CHAIN_SRC=""
+# --ca FILE: install the organization's root CA (see "--ca" below).
+CA_SRC=""
 DO_BUILD=false
 DO_START=false
 DO_WAIT=false
@@ -127,6 +129,14 @@ while [[ $# -gt 0 ]]; do
             CERT_CHAIN_SRC="${2:-}"
             if [[ -z "$CERT_CHAIN_SRC" || "$CERT_CHAIN_SRC" == -* ]]; then
                 echo "ERROR: --cert-chain needs a file: the CA's intermediate certificate(s)." >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --ca)
+            CA_SRC="${2:-}"
+            if [[ -z "$CA_SRC" || "$CA_SRC" == -* ]]; then
+                echo "ERROR: --ca needs a file: your organization's root CA certificate." >&2
                 exit 1
             fi
             shift 2
@@ -291,6 +301,12 @@ Options:
                           the pair already in certs/.  Runs on its own
       --cert-chain FILE   With --cert: the CA's intermediate certificate(s),
                           appended after your certificate
+      --ca FILE           Install your organization's root CA certificate(s) as
+                          certs/ca/org-ca.pem, to check the certificates of
+                          other servers with (today: TACACS+ checks the AD
+                          servers).  PEM, DER (.cer) or .p7b; the old file is
+                          kept as org-ca.pem.previous.  Restarts only the
+                          tacacs container, if it runs.  Runs on its own
       --with-gitlab       Enable the GitLab add-on: adds 'gitlab' to
                           COMPOSE_PROFILES in .env, so it starts with the
                           stack ('up -d', reboot, systemd unit)
@@ -428,6 +444,9 @@ Examples:
   # Install a CA-issued web certificate (no rebuild needed).
   ./setup.sh --cert nautobot.example.com.crt nautobot.example.com.key
 
+  # Trust certificates from your organization's own CA.
+  ./setup.sh --ca example-root-ca.cer
+
   # Switch to a different Nautobot version on an existing install.
   ./setup.sh -v 3.0 --build --start --wait
 
@@ -455,13 +474,13 @@ if [[ -n "$CERT_CHAIN_SRC" && "$CERT_MODE" != true ]]; then
     echo "ERROR: --cert-chain only applies to --cert." >&2
     exit 1
 fi
-if [[ "$CERT_MODE" == true ]]; then
-    if [[ "$UPGRADE" == true || "$DO_BUILD" == true || "$DO_START" == true || "$DRY_RUN" == true \
+if [[ "$CERT_MODE" == true || -n "$CA_SRC" ]]; then
+    if [[ ( "$CERT_MODE" == true && -n "$CA_SRC" ) || "$UPGRADE" == true || "$DO_BUILD" == true || "$DO_START" == true || "$DRY_RUN" == true \
           || "$VERSION_EXPLICIT" == true || "$PYTHON_EXPLICIT" == true || -n "$SSO_MODE$APPS_ADD$APPS_DEL" \
           || -n "$PROFILE_GITLAB$PROFILE_FIRMWARE$PROFILE_ANSWER_SERVICE$PROFILE_TACACS" \
           || -n "$FORGE$NFV_JOBS$NFV_SECRETS$FIRMWARE_URL$ASVC_PIN" ]]; then
-        echo "ERROR: --cert runs on its own (it only touches certs/ and restarts nautobot)." >&2
-        echo "       Run it separately: ./setup.sh --cert CERT KEY" >&2
+        echo "ERROR: --cert and --ca each run on their own (they only touch certs/ and restart one" >&2
+        echo "       container).  Run them separately: ./setup.sh --cert CERT KEY, ./setup.sh --ca FILE" >&2
         exit 1
     fi
 fi
@@ -580,6 +599,10 @@ SECRETS_HOST_DIR="${SCRIPT_DIR}/secrets"
 CERTS_HOST_DIR="${SCRIPT_DIR}/certs"
 CERT_FILE="${CERTS_HOST_DIR}/nautobot.crt"
 CERT_KEY="${CERTS_HOST_DIR}/nautobot.key"
+# The organization's CA, for checking other servers' certificates.  In its own
+# directory, so that a container can mount it without the key above.
+CA_DIR="${CERTS_HOST_DIR}/ca"
+CA_FILE="${CA_DIR}/org-ca.pem"
 
 # Subdirectories Nautobot expects inside the media volume.
 MEDIA_SUBDIRS=(
@@ -1331,6 +1354,111 @@ if [[ "$CERT_MODE" == true ]]; then
     run_compose logs --tail 200 nautobot 2>&1 | grep -iE 'ssl|cert|key|error' | tail -15 >&2 || true
     [[ -n "$CERT_GO_BACK" ]] && echo "  To go back to the previous pair:  ${CERT_GO_BACK}" >&2
     exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# --ca: check and install the organization's CA, then exit
+# ---------------------------------------------------------------------------
+# ca_check FILE WORKDIR: write the usable CA certificates of FILE to
+# WORKDIR/org-ca.pem.  Exports often have more in them (expired CAs, a server's
+# certificate), so those are left out.  At least one root must remain: without
+# it, Python 3.12 (TACACS+) trusts nothing that an intermediate signed.
+ca_check() {
+    local work="$2" n i c text roots=0
+    if [[ ! -f "$1" || ! -r "$1" ]]; then
+        echo "  FAIL  ${1} is not a readable file."; return 1
+    fi
+    if ! cert_to_pem "$1" "$work/in.pem"; then
+        echo "  FAIL  ${1} has no certificate in PEM, DER or .p7b format."; return 1
+    fi
+    n="$(awk -v d="$work" '/-----BEGIN CERTIFICATE-----/ {n++} {print > (d "/c" n ".pem")} END {print n+0}' "$work/in.pem")"
+    : > "$work/org-ca.pem"
+    for (( i = 1; i <= n; i++ )); do
+        c="$work/c$i.pem"
+        text="$(openssl x509 -in "$c" -noout -text 2>/dev/null || true)"
+        if [[ "$text" != *CA:TRUE* ]]; then
+            echo "  SKIP  not a CA, but a server's or a damaged certificate: $(cert_subject "$c")"
+            continue
+        elif ! openssl x509 -in "$c" -noout -checkend 0 >/dev/null 2>&1; then
+            echo "  SKIP  expired: $(cert_subject "$c")"
+            continue
+        elif [[ "$(cert_subject "$c")" == "$(cert_issuer "$c")" ]]; then
+            roots=$((roots + 1))
+            echo "  OK    root CA: $(cert_subject "$c")"
+        else
+            echo "  OK    intermediate CA: $(cert_subject "$c")"
+            echo "          signed by: $(cert_issuer "$c")"
+        fi
+        cat "$c" >> "$work/org-ca.pem"
+    done
+    if [[ "$roots" == 0 ]]; then
+        echo "  FAIL  there is no valid root CA in the file: one that is its own issuer.  Export the"
+        echo "        root as well; the 'signed by' lines above, if any, say which one is missing."
+        return 1
+    fi
+}
+
+if [[ -n "$CA_SRC" ]]; then
+    echo ""
+    echo "Organization CA (--ca)..."
+    command -v openssl &>/dev/null || { echo "ERROR: --ca needs openssl in PATH." >&2; exit 1; }
+    mkdir -p "$CA_DIR" 2>/dev/null || true
+    if [[ ! -w "$CA_DIR" ]]; then
+        echo "ERROR: ${CA_DIR} is not writable by $(id -un).  Fix with:" >&2
+        echo "         sudo chown -R $(id -un) '${CA_DIR}'" >&2
+        echo "       then re-run.  Nothing was changed." >&2
+        exit 1
+    fi
+    CA_STAGE="$(mktemp -d "${CA_DIR}/.stage.XXXXXX")"
+    trap 'rm -rf "$CA_STAGE"' EXIT
+    echo "  Checking ${CA_SRC} ..."
+    if ! ca_check "$CA_SRC" "$CA_STAGE"; then
+        echo "" >&2
+        echo "ERROR: the CA was not installed (see FAIL above); nothing was changed." >&2
+        exit 1
+    fi
+    if [[ -s "$CA_FILE" ]] && ! cmp -s "$CA_FILE" "$CA_STAGE/org-ca.pem"; then
+        cp "$CA_FILE" "${CA_FILE}.previous"
+        echo "  Previous file kept as certs/ca/org-ca.pem.previous"
+    fi
+    chmod 644 "$CA_STAGE/org-ca.pem"
+    mv -f "$CA_STAGE/org-ca.pem" "$CA_FILE"
+    echo "  Installed certs/ca/org-ca.pem"
+
+    # TACACS+ uses only the first CA file it finds.
+    CA_NAMED="$(env_value TACACS_AD_CA_FILE)"
+    if [[ -n "$CA_NAMED" ]]; then
+        if [[ "$CA_NAMED" != /certs/ca/org-ca.pem ]]; then
+            echo "  NOTE  TACACS+ doesn't use it: TACACS_AD_CA_FILE in .env names another file."
+        fi
+    elif [[ -e "${SECRETS_HOST_DIR}/tacacs/ad-ca.pem" ]]; then
+        echo "  NOTE  TACACS+ doesn't use it while secrets/tacacs/ad-ca.pem exists.  To switch, delete"
+        echo "        that file, then: docker compose restart tacacs"
+    fi
+    if [[ "$(env_value TACACS_AD_TLS_VERIFY | tr '[:upper:]' '[:lower:]')" == false ]]; then
+        echo "  NOTE  TACACS_AD_TLS_VERIFY=false in .env: TACACS+ checks no certificate.  Remove that"
+        echo "        line, then: docker compose up -d --no-deps tacacs"
+    fi
+    if [[ -z "$(run_compose ps -q --status running tacacs 2>/dev/null || true)" ]]; then
+        echo ""
+        echo "Done.  The TACACS+ server is not running; it uses the CA when it starts.  If its image"
+        echo "was built before --ca existed, rebuild it once: docker compose build tacacs"
+        exit 0
+    fi
+    echo ""
+    echo "Restarting the tacacs container (no TACACS+ logins for a few seconds)..."
+    if ! run_compose up -d --force-recreate --no-deps tacacs; then
+        echo "ERROR: could not restart tacacs (see above)." >&2
+        exit 1
+    fi
+    if ! run_compose exec -T tacacs grep -q /certs/ca/org-ca.pem /usr/local/bin/tacacs-entrypoint.py; then
+        echo "ERROR: the CA is installed, but the tacacs image is too old to use it.  Rebuild it once:" >&2
+        echo "         docker compose up -d --build --no-deps tacacs" >&2
+        exit 1
+    fi
+    echo ""
+    echo "Done.  To check the AD servers' certificates with it: ./tacacs/troubleshoot.sh"
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -2244,8 +2372,8 @@ fi
 if ! grep -qE '^#?[[:space:]]*TACACS_AD_TLS_VERIFY=' "$ENV_FILE"; then
     TAC_AD_HINTS+='
 # TACACS+: false accepts any certificate from the domain controller (lab only:
-# someone in between could collect AD passwords).  Better: save the AD root CA
-# as ./secrets/tacacs/ad-ca.pem, which needs no setting.
+# someone in between could collect AD passwords).  Better: install the
+# root CA of your organization: ./setup.sh --ca FILE.
 #TACACS_AD_TLS_VERIFY=true
 '
 fi
