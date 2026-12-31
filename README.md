@@ -136,7 +136,8 @@ nautobot-composer/
 │   ├── entrypoint.py         #   supervises the daemon + render loop
 │   ├── jobs/                 #   Apply and Report, Show Logs Jobs (bind-mounted into the Jobs directory)
 │   ├── healthcheck.py        #   TCP/49 liveness probe
-│   └── troubleshoot.sh       #   Finds out why AD logins fail (run it on the host)
+│   ├── troubleshoot.sh       #   Finds out why AD logins fail (run it on the host)
+│   └── ad_login_test.py      #   Tests one login straight against AD, from any computer
 ├── Dockerfile                # Custom Nautobot image with Apps
 ├── requirements.txt          # Symlink → requirements-{major}.x.txt (set by setup.sh)
 ├── requirements-3.x.txt      # App pins for Nautobot 3.x
@@ -1369,6 +1370,14 @@ This checks the settings, the connection, the certificate, the bind account, the
 ```
 
 If AD refuses the bind account, `./tacacs/troubleshoot.sh --manual` goes through it step by step: it asks for the name and password, tries them instead of those in `.env`, and says what to change there.
+
+If AD still answers `52e` to a name and password that you are sure of, take this project out of the test. [`tacacs/ad_login_test.py`](tacacs/ad_login_test.py) needs only Python 3.8 or newer, so copy it to any computer that reaches the domain controller (Windows and macOS too):
+
+```bash
+python3 ad_login_test.py dc1.ad.example.com
+```
+
+It sends one login straight to AD. If AD refuses that too, the cause is the name, the password, the account or AD: the script lists what to check, and what to ask the AD admin.
 
 It changes nothing and needs no rebuild. It never prints passwords, but does print names of servers, users and groups. AD counts a refused password toward its lockout limit.
 
