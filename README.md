@@ -14,6 +14,8 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 >
 > - [Entra ID sign-in](#entra-id-sso-optional) (OIDC or SAML) with group sync. Needs Nautobot 2.4.49+ or 3.3.1+.
 > - [`setup.sh --upgrade`](#upgrade-nautobot-patch-release) for patch releases, with a backup and rollback steps, and [`setup.sh --cert`](#web-tls-certificate) to install your own web certificate.
+> - [`setup.sh --ca`](#organization-ca) to install your organization's root CA. The TACACS+ server checks the domain controllers with it.
+> - TACACS+: [manage the devices and their keys in Nautobot](#manage-devices-from-nautobot), with a Job to apply them and one to show the server's logs. [`tacacs/troubleshoot.sh`](#tacacs-every-ad-login-fails-with-no-answer-from-ldap-backend) finds out why AD logins fail, [`TACACS_AD_TLS_ALLOW_SHORT_KEY`](#configure-field) accepts a domain controller's 1024-bit certificate for now, and `./add-secret.sh --tacacs-breakglass` changes the [break-glass password](#break-glass-local-admin).
 > - Firmware jobs: [upload from the browser by link](#upload-by-link), and [report on or remove files](#report-and-remove-files).
 > - [Optional apps](#optional-apps) with `setup.sh --with-apps`, including [AWS secrets](#aws-secrets).
 >
@@ -26,7 +28,7 @@ Production-ready Docker Compose deployment for [Nautobot 3.x](https://docs.nauto
 > - **After the pull:** the first `docker compose up -d` recreates the Nautobot, database and Valkey containers once, plus the firmware and answer service ones if you use them (a short outage; data is kept). Login cookies are HTTPS-only.
 > - **After you re-run `setup.sh`:** Valkey gets a password, `/metrics` needs authentication, and GitLab is pinned to the version you run.
 > - **Design Builder is no longer installed by default.** Existing installs keep it until you remove it; a fresh `.env` starts without it.
-> - **TACACS+:** devices without a tag in Nautobot are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login.
+> - **TACACS+:** devices not turned on for TACACS+ in Nautobot (the *TACACS+ enabled* checkbox, or the tag `tacacs`) are refused unless `TACACS_OPEN_DEFAULT=true` is in `.env`. Once the image is rebuilt, with `TACACS_AD_TLS_VERIFY=false`, `ldap://` uses StartTLS, so a domain controller without TLS refuses every login. The new Jobs, `--ca` and the short key setting need that image too: `./setup.sh --build --start`.
 > - **Golden Config** logs in with the device's Secrets Group (access type Generic); `NAPALM_*` from `.env` is only for what the group doesn't have, and for devices without a group.
 > - **Answer service:** only three paths under `secrets/` are mounted, so a root SSH keys file kept elsewhere must be moved.
 > - **`reset.sh`** refuses to touch volumes that belong to another checkout.
@@ -84,6 +86,41 @@ Nautobot will be available at:
 - **HTTPS (self-signed):** `https://localhost`
 
 The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 stays free for the [firmware server's](#firmware-server-optional) HTTP download endpoint, whose consumers can't always specify a port. The default certificate is self-signed (browser warning); install your own with `./setup.sh --cert CERT KEY` — see [Web TLS Certificate](#web-tls-certificate).
+
+### setup.sh switches
+
+`./setup.sh --help` has the details and more examples. The choices are stored in `.env`, so a later run doesn't need them again. After a switch marked *start*, add `--start` (or run `docker compose up -d`); after one marked *build*, add `--build --start`.
+
+| Switch | What it does |
+|---|---|
+| **Run** | |
+| `--build` | Build the images |
+| `--start` | Start the stack |
+| `--wait` | Start it and wait until Nautobot is healthy |
+| `--debug` | Print every command the script runs. The output can contain passwords, so don't share it |
+| `-h`, `--help` | Show the help |
+| **Version** | |
+| `-v`, `--version VERSION` | Nautobot version, such as `3.3` or `2.4` (*build*) |
+| `-p`, `--python VERSION` | Python version of the Nautobot image, such as `3.12` (*build*) |
+| `--upgrade[=X.Y.Z]` | [Patch upgrade](#upgrade-nautobot-patch-release) of a running stack, with a backup. Add `--dry-run` to only see the plan |
+| **Certificates** (each runs on its own) | |
+| `--cert [CERT KEY]` | Install your [web certificate](#web-tls-certificate). Without files: check and apply the pair in `certs/` |
+| `--cert-chain FILE` | With `--cert`: the CA's intermediate certificate |
+| `--ca FILE` | Install your [organization's root CA](#organization-ca) |
+| **Sign-in and apps** | |
+| `--with-sso[=oidc\|saml]`, `--without-sso` | [Entra ID sign-in](#entra-id-sso-optional) (*start*) |
+| `--with-apps=LIST`, `--without-apps=LIST` | [Optional apps](#optional-apps) (*build*) |
+| **Add-ons** (*build*) | A `--without-…` switch doesn't stop a container that is running |
+| `--with-gitlab`, `--without-gitlab` | [GitLab](#gitlab-optional) |
+| `--with-firmware`, `--without-firmware` | [Firmware server](#firmware-server-optional) |
+| `--firmware-url URL` | The [download address](#device-download-url) devices use, if the detected one is wrong |
+| `--with-tacacs`, `--without-tacacs` | [TACACS+ server](#tacacs-server-optional) |
+| `--with-answer-service`, `--without-answer-service` | [Answer service](#answer-service-optional) |
+| `--answer-service-version TAG` | Its image version, such as `v0.1.0` |
+| `--enable-forge`, `--disable-forge` | Its media forge |
+| **NFV** (see the next section) | |
+| `--with-nfv-jobs` | Add the nautobot-proxmox jobs to a running Nautobot |
+| `--nfv-secrets` | Ask for the secrets those jobs need |
 
 ### NFV convenience flags (nautobot-proxmox integration)
 
@@ -472,6 +509,7 @@ Also new in this version, whether or not you re-run `setup.sh`:
 - **Golden Config uses Secrets Groups.** Its jobs, and Device Onboarding's **Sync Network Data**, used only `NAPALM_USERNAME` and `NAPALM_PASSWORD` from `.env`. They now use the device's Secrets Group first (access type Generic), so check that the login in it works. One secret that can't be read stops the whole run, for the Intended and Compliance jobs too. Devices without a group still use `.env`. See [Device credentials](#device-credentials).
 - **Answer service:** only `secrets/nodes`, `secrets/root_password_hash` and `secrets/root_ssh_keys` are mounted. If `ANSWER_ROOT_SSH_KEYS_FILE` points anywhere else, move the file to `secrets/root_ssh_keys` and set `ANSWER_ROOT_SSH_KEYS_FILE=/secrets/root_ssh_keys` (`setup.sh` warns).
 - **TACACS+ after a rebuild:** with `TACACS_AD_TLS_VERIFY=false`, `ldap://` URLs now use StartTLS, so the domain controller needs TLS (`setup.sh` warns). With validation on they are ignored, as before. The service won't start with an empty `TACACS_DEFAULT_KEY`, and serves the catch-all client only when `TACACS_OPEN_DEFAULT=true` (only Docker Desktop needs it).
+- **TACACS+ from Nautobot, `--ca` and the short key setting** need the rebuilt TACACS+ image, and the Jobs also new Nautobot containers: `./setup.sh --build --start` does both. Devices with the `tacacs` tag and a CA in `secrets/tacacs/ad-ca.pem` keep working.
 - **Login cookies are HTTPS-only.** The stack serves HTTPS; a custom setup that reaches Nautobot over plain HTTP can no longer log in.
 - **Valkey evicts only cached data** when it reaches `REDIS_MAXMEMORY` (`volatile-lru`, was `allkeys-lru`), never queued jobs.
 - **uWSGI header buffer is 32768 bytes** (`NAUTOBOT_UWSGI_BUFFER_SIZE`, was 4096), so the Entra ID SSO return trip fits.
@@ -718,6 +756,42 @@ With an internal (enterprise) CA, clients trust your organization's root; the in
 
 For fully automated CA issuance (Let's Encrypt) instead of dropping files in by hand, the [production overlay](#production-considerations) runs Caddy in front of Nautobot — see `docker-compose.override.prod.yml.example`.
 
+### Get certificate files onto the server
+
+Certificates are public, so copy them any way you like. The private key (`.key`) is secret. Best is that it never travels: make the key and the certificate request (CSR) on the server, in the project folder.
+
+```bash
+openssl req -new -newkey rsa:2048 -nodes -keyout certs/request.key -out certs/request.csr -subj "/CN=nautobot.example.com" -addext "subjectAltName=DNS:nautobot.example.com"
+```
+
+Give `certs/request.csr` to your CA, copy the certificate it issues to the server, and install the two:
+
+```bash
+./setup.sh --cert nautobot.example.com.crt certs/request.key
+```
+
+Then delete `certs/request.key`: `certs/nautobot.key` is the same key. To renew with the same key, give `certs/nautobot.key` as the key. Everything in `certs/` but the READMEs is git-ignored.
+
+If you already have the key on your computer, copy it with `scp` only, never by mail or chat (the commands here assume that the project is `nautobot-composer` in your home folder on the server):
+
+```bash
+scp nautobot.example.com.crt nautobot.example.com.key server.example.com:nautobot-composer/certs/
+```
+
+Install them on the server, then delete these two copies there and the key on your computer:
+
+```bash
+./setup.sh --cert certs/nautobot.example.com.crt certs/nautobot.example.com.key
+```
+
+A CA certificate can be sent and installed in one command from your computer (macOS or Linux):
+
+```bash
+ssh server.example.com 'cd nautobot-composer && cat > ca.tmp && ./setup.sh --ca ca.tmp; rm -f ca.tmp' < example-root-ca.pem
+```
+
+There is no Nautobot Job for this on purpose. An uploaded key would pass through Nautobot's database, and through the worker, where any other Job can read it. And any other Job could replace an uploaded CA before you install it: with a false CA, someone could pose as your domain controller and collect passwords.
+
 ## Organization CA
 
 Servers inside your organization, such as the Active Directory domain controllers, usually have certificates from your own CA, which containers don't trust. Install its root certificate once:
@@ -726,7 +800,7 @@ Servers inside your organization, such as the Active Directory domain controller
 ./setup.sh --ca example-root-ca.cer
 ```
 
-It accepts PEM, DER (`.cer` from Windows) and `.p7b` files, with one or more certificates, and writes the CAs to `certs/ca/org-ca.pem`. Expired CAs and server certificates in the file are left out. At least one valid **root** must be in it (a certificate whose subject and issuer are the same); otherwise nothing is changed. The certificate is public, not a secret.
+It accepts PEM, DER (`.cer` from Windows) and `.p7b` files, with one or more certificates, and writes the CAs to `certs/ca/org-ca.pem`. Expired CAs and server certificates in the file are left out. At least one valid **root** must be in it (a certificate whose subject and issuer are the same); otherwise nothing is changed. The certificate is public, not a secret. To install it straight from your computer, see [Get certificate files onto the server](#get-certificate-files-onto-the-server).
 
 - **Where to get it:** on a domain-joined Windows PC, run `certlm.msc` and export it from *Trusted Root Certification Authorities*. On a company Mac: `security find-certificate -a -c "Example Root CA" -p > example-root-ca.pem`.
 - **What uses it:** the TACACS+ server, to check the domain controllers. `--ca` restarts that container if it runs. Nautobot itself doesn't use it yet.

@@ -273,6 +273,8 @@ Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
        ./setup.sh --upgrade[=X.Y.Z] [--dry-run]
+       ./setup.sh --cert [CERT KEY] [--cert-chain FILE]
+       ./setup.sh --ca FILE
 
 Options:
   -v, --version VERSION   Nautobot version.  An existing install keeps the
