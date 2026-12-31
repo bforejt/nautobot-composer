@@ -104,6 +104,7 @@ The web UI is HTTPS-only: the plain-HTTP mapping was removed so host port 80 sta
 | `-v`, `--version VERSION` | Nautobot version, such as `3.3` or `2.4` (*build*) |
 | `-p`, `--python VERSION` | [Python version](#change-the-python-version) of the Nautobot image, such as `3.14` (*build*) |
 | `--upgrade[=X.Y.Z]` | [Patch upgrade](#upgrade-nautobot-patch-release) of a running stack, with a backup. Add `--dry-run` to only see the plan |
+| `--skip-backup=media`, `--skip-backup` | With `--upgrade`: back up only the database, or nothing |
 | **Certificates** (each runs on its own) | |
 | `--cert [CERT KEY]` | Install your [web certificate](#web-tls-certificate). Without files: check and apply the pair in `certs/` |
 | `--cert-chain FILE` | With `--cert`: the CA's intermediate certificate |
@@ -526,6 +527,7 @@ Also new in this version, whether or not you re-run `setup.sh`:
 ./setup.sh --upgrade --dry-run    # show the plan; changes nothing
 ./setup.sh --upgrade              # latest patch of the train in .env
 ./setup.sh --upgrade=3.3.1        # a specific patch release
+./setup.sh --upgrade --skip-backup=media    # back up only the database
 ```
 
 What it does, in order:
@@ -541,7 +543,9 @@ If anything fails before step 5 (a build error, a failed backup, Ctrl-C), the ru
 
 It does not touch GitLab (it has its own required upgrade path and isn't in `backup.sh`) or the answer service (pinned by `ANSWER_SERVICE_VERSION`). The TACACS+ and firmware download images are rebuilt on their pinned base images but get no rollback tag. `.env` keeps its pin style: a train such as `3.3-py3.12` stays a train, an exact tag such as `3.3.0-py3.12` becomes the new exact tag.
 
-**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh --db-file … --media-file …` with the pre-upgrade backup; `docker compose up -d`. Restore while the Nautobot containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
+**Skipping the backup.** With `--skip-backup=media` only the database is backed up, for example when there are too many media files. The upgrade changes the database and not the media files, so that is enough to roll back. `--skip-backup` makes no backup at all: once the migrations have started, only a backup of your own can bring back the old version.
+
+**Rollback.** Use the commands the upgrade printed. They are, in this order: stop `nautobot`, `celery_worker` and `celery_beat`; `docker tag` each `…:pre-upgrade-<old version>` image back; set `NAUTOBOT_VERSION` in `.env` to the old exact version; `./restore.sh` with the pre-upgrade backup; `docker compose up -d`. Restore while the Nautobot containers are stopped: started, they would migrate the restored database forward again. Once you are happy with the new version, `docker image rm` the `pre-upgrade-*` tags; old backups in `./backups/` are not pruned automatically.
 
 Without `--upgrade`, an existing install keeps the version in `.env` (only `-v` changes it), and a build reuses the cached base image unless `-v` names a different train, or SSO is on and the cached image is older than SSO needs. So a floating train such as `3.3` stays on whatever patch was first pulled until you run `--upgrade`.
 

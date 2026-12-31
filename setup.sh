@@ -39,6 +39,7 @@ DEBUG_MODE=false
 # "Patch upgrade" block below).  Empty target = latest patch of the train.
 UPGRADE=false
 UPGRADE_TARGET=""
+SKIP_BACKUP=""     # with --upgrade: "media" or "all"
 DRY_RUN=false
 # --cert [CERT KEY] [--cert-chain FILE]: install / re-check the web TLS
 # certificate and apply it (see "Web TLS certificate" below).
@@ -106,6 +107,14 @@ while [[ $# -gt 0 ]]; do
                 echo "ERROR: $1 — the target must be a patch release like --upgrade=3.3.1" >&2
                 exit 1
             fi
+            shift
+            ;;
+        --skip-backup|--skip-backup=all)
+            SKIP_BACKUP=all
+            shift
+            ;;
+        --skip-backup=media)
+            SKIP_BACKUP=media
             shift
             ;;
         --dry-run)
@@ -272,7 +281,7 @@ Usage: ./setup.sh [-v VERSION] [-p PYTHON] [--with-gitlab] [--with-firmware]
                   [--with-apps=LIST] [--without-apps=LIST]
                   [--enable-forge] [--with-nfv-jobs] [--nfv-secrets]
                   [--build] [--start] [--wait] [--debug]
-       ./setup.sh --upgrade[=X.Y.Z] [--dry-run]
+       ./setup.sh --upgrade[=X.Y.Z] [--skip-backup[=media]] [--dry-run]
        ./setup.sh --cert [CERT KEY] [--cert-chain FILE]
        ./setup.sh --ca FILE
 
@@ -291,6 +300,11 @@ Options:
                           Stays on the train and never downgrades: a minor or
                           major move is -v (README: Upgrade Nautobot).
                           GitLab and the answer service are not touched
+      --skip-backup[=media]
+                          With --upgrade: make no backup, or with =media only
+                          one of the database.  An upgrade changes the database
+                          and not the media files, so =media is enough to roll
+                          back; without any backup you can't
       --dry-run           With --upgrade: print the plan, change nothing
       --cert [CERT KEY]   Install a CA-issued web certificate and its private
                           key (e.g. --cert nautobot.example.com.crt
@@ -485,6 +499,10 @@ if [[ "$CERT_MODE" == true || -n "$CA_SRC" ]]; then
         echo "       container).  Run them separately: ./setup.sh --cert CERT KEY, ./setup.sh --ca FILE" >&2
         exit 1
     fi
+fi
+if [[ -n "$SKIP_BACKUP" && "$UPGRADE" != true ]]; then
+    echo "ERROR: --skip-backup only applies to --upgrade." >&2
+    exit 1
 fi
 if [[ "$DRY_RUN" == true && "$UPGRADE" != true ]]; then
     echo "ERROR: --dry-run only applies to --upgrade." >&2
@@ -1657,7 +1675,15 @@ if [[ "$UPGRADE" == true ]]; then
     echo "       locally built images on fresh base images (--pull) — the stack keeps"
     echo "       running meanwhile"
     echo "    2. stop Nautobot and the Celery workers (a job still running after 10 s"
-    echo "       is stopped), then back up the database and media with ./backup.sh"
+    case "$SKIP_BACKUP" in
+        all)
+            echo "       is stopped).  NO BACKUP (--skip-backup): once step 3 has begun, only"
+            echo "       a backup of your own can bring back ${UP_FROM}" ;;
+        media)
+            echo "       is stopped), then back up the database only (--skip-backup=media)" ;;
+        *)
+            echo "       is stopped), then back up the database and media with ./backup.sh" ;;
+    esac
     echo "    3. start Nautobot alone (it runs the database migrations) and wait"
     echo "       until it is healthy"
     echo "    4. start the rest of the stack and check the running version"
@@ -1665,7 +1691,7 @@ if [[ "$UPGRADE" == true ]]; then
     echo "    is started again."
     echo "    Not touched: GitLab (needs its own upgrade path and backup) and the"
     echo "    answer service (pinned by ANSWER_SERVICE_VERSION)"
-    if [[ "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
+    if [[ "$SKIP_BACKUP" != all && "$UP_FREE_KB" =~ ^[0-9]+$ ]]; then
         echo "    Free disk where the backup goes: $(( UP_FREE_KB / 1048576 )) GB"
         if (( UP_FREE_KB < 5 * 1048576 )); then
             echo "    WARNING: under 5 GB free — the backup and the image rebuild may not fit." >&2
@@ -1947,7 +1973,11 @@ if [[ "$UPGRADE" == true ]]; then
             done
         fi
         echo "    set NAUTOBOT_VERSION=${UP_FROM}-py${UP_PY} in .env (a later --build then stays on ${UP_FROM})"
-        echo "    ./restore.sh --db-file $(printf '%q' "$UP_DB_BACKUP") --media-file $(printf '%q' "$UP_MEDIA_BACKUP")"
+        case "$SKIP_BACKUP" in
+            all)   echo "    ./restore.sh -t db --db-file <YOUR backup from before the upgrade: this run made none>" ;;
+            media) echo "    ./restore.sh -t db --db-file $(printf '%q' "$UP_DB_BACKUP")" ;;
+            *)     echo "    ./restore.sh --db-file $(printf '%q' "$UP_DB_BACKUP") --media-file $(printf '%q' "$UP_MEDIA_BACKUP")" ;;
+        esac
         echo "    docker compose up -d"
         echo "  Restore with the Nautobot containers stopped, as above: started, they"
         echo "  would migrate the restored database forward again."
@@ -1996,8 +2026,10 @@ if [[ "$UPGRADE" == true ]]; then
         elif [[ "$UP_PHASE" == migrating && $rc -ne 0 ]]; then
             echo "" >&2
             echo "The upgrade did not finish.  Nautobot ${UP_TO} was started on the database," >&2
-            echo "so the migrations may have run.  Backups: ${UP_DB_BACKUP}" >&2
-            echo "                                         ${UP_MEDIA_BACKUP}" >&2
+            echo "so the migrations may have run.  Backups: ${UP_DB_BACKUP:-none (--skip-backup)}" >&2
+            if [[ -n "$UP_MEDIA_BACKUP" ]]; then
+                echo "                                         ${UP_MEDIA_BACKUP}" >&2
+            fi
             echo "  To go forward: if a container is still starting (Nautobot migrating), watch it" >&2
             echo "  (docker compose logs -f nautobot); once Nautobot is healthy, finish with:" >&2
             echo "    docker compose up -d" >&2
@@ -3567,21 +3599,31 @@ if [[ "$DO_START" == true ]]; then
         UP_APPS_STOPPED=true
         run_compose stop nautobot celery_worker celery_beat
         echo ""
-        echo "Backing up before the upgrade (./backup.sh)..."
-        UP_BACKUP_LOG="$(mktemp)"
-        # NAUTOBOT_VER names the files: backup.sh cannot ask the stopped container.
-        if ! NAUTOBOT_VER="$UP_FROM" "${SCRIPT_DIR}/backup.sh" 2>&1 | tee "$UP_BACKUP_LOG"; then
+        if [[ "$SKIP_BACKUP" == all ]]; then
+            echo "Making no backup (--skip-backup)."
+        else
+            UP_BACKUP_TYPE=all
+            if [[ "$SKIP_BACKUP" == media ]]; then UP_BACKUP_TYPE=db; fi
+            echo "Backing up before the upgrade (./backup.sh -t ${UP_BACKUP_TYPE})..."
+            UP_BACKUP_LOG="$(mktemp)"
+            # NAUTOBOT_VER names the files: backup.sh cannot ask the stopped container.
+            if ! NAUTOBOT_VER="$UP_FROM" "${SCRIPT_DIR}/backup.sh" -t "$UP_BACKUP_TYPE" 2>&1 | tee "$UP_BACKUP_LOG"; then
+                rm -f "$UP_BACKUP_LOG"
+                echo "ERROR: the backup failed, so the upgrade stops here." >&2
+                if [[ -z "$SKIP_BACKUP" ]]; then
+                    echo "       If only the media files failed, run the same command with" >&2
+                    echo "       --skip-backup=media added, to go on without them." >&2
+                fi
+                exit 1
+            fi
+            UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
+            UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
             rm -f "$UP_BACKUP_LOG"
-            echo "ERROR: the backup failed, so the upgrade stops here." >&2
-            exit 1
-        fi
-        UP_DB_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_db_[^/]*\.sql\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
-        UP_MEDIA_BACKUP="$(sed -n 's/^  Created: \(.*nautobot_media_[^/]*\.tar\.gz\) (.*)$/\1/p' "$UP_BACKUP_LOG" | tail -1)"
-        rm -f "$UP_BACKUP_LOG"
-        if [[ -z "$UP_DB_BACKUP" || -z "$UP_MEDIA_BACKUP" ]]; then
-            echo "ERROR: backup.sh did not report both a database and a media file, so the" >&2
-            echo "       upgrade stops here." >&2
-            exit 1
+            if [[ -z "$UP_DB_BACKUP" || ( -z "$UP_MEDIA_BACKUP" && "$SKIP_BACKUP" != media ) ]]; then
+                echo "ERROR: backup.sh did not report every file it should make, so the" >&2
+                echo "       upgrade stops here." >&2
+                exit 1
+            fi
         fi
         # Migrations run in each Nautobot container's entrypoint
         # (post_upgrade).  Start Nautobot alone so they run once, with no
@@ -3682,8 +3724,8 @@ if [[ "$UPGRADE" == true ]]; then
     fi
     UP_PHASE=done
     echo "Upgrade complete: Nautobot ${UP_FROM} -> ${UP_TO}."
-    echo "  Backups: ${UP_DB_BACKUP}"
-    echo "           ${UP_MEDIA_BACKUP}"
+    echo "  Backups: ${UP_DB_BACKUP:-none (--skip-backup)}"
+    if [[ -n "$UP_MEDIA_BACKUP" ]]; then echo "           ${UP_MEDIA_BACKUP}"; fi
     print_rollback
     echo "  Once you are happy with ${UP_TO}, free the old images:"
     if [[ ${#UP_IMAGE_REFS[@]} -gt 0 ]]; then
