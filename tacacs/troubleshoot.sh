@@ -145,6 +145,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     tls = runpy.run_path("/usr/local/bin/tacacs-entrypoint.py")["configure_ad_tls"]()
 verify = tls is not None
 ca_file = (tls or {}).get("ca_certs_file", "the system's CAs")
+short_key = "ciphers" in (tls or {})  # TACACS_AD_TLS_ALLOW_SHORT_KEY=true
 try:
     tls = ldap3.Tls(**(tls or {"validate": ssl.CERT_NONE}))
 except Exception:
@@ -159,8 +160,11 @@ def certificate(host, port):
     try:
         with socket.create_connection((host, port), 5) as sock, context.wrap_socket(sock) as wrapped:
             der = wrapped.getpeercert(True)
-        text = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-subject", "-issuer", "-enddate",
-                               "-ext", "subjectAltName"], input=der, capture_output=True).stdout.decode()
+        def x509(*options):
+            return subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", *options],
+                                  input=der, capture_output=True).stdout.decode()
+        text = x509("-subject", "-issuer", "-enddate", "-ext", "subjectAltName")
+        text += "\n".join(re.findall(r"Public-Key: .*|^    Signature Algorithm: .*", x509("-text"), re.M))
         return ["The certificate it shows:"] + ["  " + line.strip() for line in text.splitlines() if line.strip()]
     except Exception:
         return []
@@ -198,8 +202,23 @@ def connect(url):
         text = str(exc)
         if "CERTIFICATE_VERIFY_FAILED" in text:
             text = re.sub(r"^.*verify failed: | \(_ssl.*$", "", text).strip("()\"', ")
-            warn(f"{url}: the certificate is refused: {text}",
-                 *certificate(server.host, server.port),
+            shown = certificate(server.host, server.port)
+            if "too weak" in text:
+                if text.startswith("CA certificate key"):
+                    why = ["The weak key is not in this certificate but in a CA above it, which needs an RSA key",
+                           "of 2048 bits or more.  Have the CA renewed with a longer key."]
+                else:
+                    why = ["The CA file is not the cause.  A certificate needs an RSA key of 2048 bits or more, and",
+                           "a SHA-256 signature.  ('EE certificate' is the domain controller's own.)  Have it issued",
+                           "again, or use a domain controller with a stronger one."]
+                if "key too weak" in text and short_key:
+                    why += ["TACACS_AD_TLS_ALLOW_SHORT_KEY=true is set, but accepts no less than 1024 bits."]
+                elif "key too weak" in text:
+                    why += ["Until then, TACACS_AD_TLS_ALLOW_SHORT_KEY=true in .env accepts 1024 bits.  Then run",
+                            "'docker compose up -d --no-deps tacacs'."]
+                warn(f"{url}: the certificate is refused: {text}", *shown, *why)
+                return None
+            warn(f"{url}: the certificate is refused: {text}", *shown,
                  f"Checked with: {ca_file}",
                  "If its CA isn't in there, install your organization's root CA:  ./setup.sh --ca FILE",
                  "In a lab, TACACS_AD_TLS_VERIFY=false skips the check.")
@@ -214,7 +233,8 @@ def connect(url):
             warn(f"{url}: the port is open, but there is no TLS: {text}",
                  "Has the domain controller a certificate for LDAPS?")
         return None
-    ok(f"{url}: connected ({address}, {conn.socket.version()}, certificate {'checked' if verify else 'NOT checked'})")
+    ok(f"{url}: connected ({address}, {conn.socket.version()}, "
+       f"certificate {'NOT checked' if not verify else 'checked, short keys allowed' if short_key else 'checked'})")
     return conn
 
 conn = None

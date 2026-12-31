@@ -118,6 +118,12 @@ def ad_tls_kwargs():
         names.append(n)
     if names:
         kwargs["valid_names"] = names
+    if os.environ.get("TACACS_AD_TLS_ALLOW_SHORT_KEY", "").strip().lower() == "true":
+        log("WARNING: TACACS_AD_TLS_ALLOW_SHORT_KEY=true: 1024-bit keys are accepted "
+            "from the DC and its CAs; remove it once the certificate is reissued")
+        # OpenSSL's level 1 accepts 1024 bits.  Same ciphers as without it.
+        ciphers = [c["name"] for c in ssl.create_default_context().get_ciphers()]
+        kwargs["ciphers"] = ":".join(ciphers + ["@SECLEVEL=1"])
     return kwargs
 
 
@@ -193,7 +199,7 @@ def configure_ad_tls():
     parts += [f"{k}={v!r}" for k, v in kwargs.items() if k != "validate"]
     os.environ["TLS_OPTIONS"] = ", ".join(parts)
     log("AD LDAPS certificate validation ON (" +
-        ", ".join(f"{k}={v}" for k, v in kwargs.items() if k != "validate") + ")")
+        ", ".join(f"{k}={v}" for k, v in kwargs.items() if k not in ("validate", "ciphers")) + ")")
     return kwargs
 
 

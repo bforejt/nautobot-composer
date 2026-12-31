@@ -1361,8 +1361,8 @@ fi
 # ---------------------------------------------------------------------------
 # ca_check FILE WORKDIR: write the usable CA certificates of FILE to
 # WORKDIR/org-ca.pem.  Exports often have more in them (expired CAs, a server's
-# certificate), so those are left out.  At least one root must remain: without
-# it, Python 3.12 (TACACS+) trusts nothing that an intermediate signed.
+# certificate), so those are left out.  At least one root must remain: many
+# programs trust nothing that an intermediate signed without its root.
 ca_check() {
     local work="$2" n i c text roots=0
     if [[ ! -f "$1" || ! -r "$1" ]]; then

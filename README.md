@@ -1133,6 +1133,7 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_AD_CA_FILE` | CA certificate the DC cert must chain to, only for AD. Rarely needed: by default it is `./secrets/tacacs/ad-ca.pem` if that exists, else [your organization's CA](#organization-ca), else the system CA store. A file named here that doesn't exist makes every AD login fail (fail closed). |
 | `TACACS_AD_GROUP_BASE_DN` | DN of the container holding the two groups (e.g. `CN=Users,DC=ad,DC=example,DC=com`). Pins the mapping to exactly `CN=<group>,<this DN>`. Unset, a group with the same CN in **any** OU grants the privilege (the entrypoint logs a WARNING). |
 | `TACACS_AD_TLS_NAME` | Name(s) the DC certificate carries (CN/SAN), space-separated. Needed when `TACACS_AD_URLS` uses IP addresses, since the certificate is matched against the URL host *or* one of these names. |
+| `TACACS_AD_TLS_ALLOW_SHORT_KEY` | `true` accepts 1024-bit RSA keys, in the DC certificate and in its CAs, and 1024-bit keys in the key exchange (default `false`: 2048 bits or more). The CA and the name are still checked, and SHA-1 signatures refused. Only until the certificate is reissued. |
 | `TACACS_ADMIN_GROUP` / `TACACS_READONLY_GROUP` | AD group names mapped to priv-15 / priv-1. |
 | `TACACS_BREAKGLASS_USER` | Username of the server-side break-glass local admin (default `breakglass`; see below). Its password hash lives in `./secrets/tacacs/breakglass.hash`, **not** `.env`. |
 | `TACACS_NAUTOBOT_TOKEN` | Nautobot API token for looking up tagged devices (read-only access is enough, but it must see all of them). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ tagged devices only change when **TACACS+: Apply and Report** runs. |
@@ -1434,6 +1435,7 @@ docker compose logs tacacs | grep 'AD TLS check'
 |---|---|
 | `certificate verify failed: unable to get local issuer certificate` | The DC cert isn't signed by a trusted CA. Install [your organization's root CA](#organization-ca): `./setup.sh --ca FILE`. |
 | `doesn't match any name in ['<ip>']` | `TACACS_AD_URLS` uses an IP the certificate doesn't carry. Set `TACACS_AD_TLS_NAME` to the certificate's DNS name, or use that name in the URL. |
+| `EE certificate key too weak` | The DC's own certificate has an RSA key under 2048 bits. Have it reissued with 2048 bits or more, or use another DC. Until then, set `TACACS_AD_TLS_ALLOW_SHORT_KEY=true` in `.env` and run `docker compose up -d --no-deps tacacs`. |
 | `TACACS_AD_CA_FILE=… does not exist` | Fix the path; it's the path *inside* the container (`/secrets/tacacs/...` or `/certs/ca/...`). |
 | `certificate has expired` | Renew the DC certificate, then re-export its CA if the CA changed. |
 
