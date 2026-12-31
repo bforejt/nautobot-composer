@@ -8,7 +8,7 @@ config, and never edited by hand.
 
 Data sources (all authored in Nautobot / the stack's .env):
   * enabled devices   — custom field tacacs_enabled, with the key from the
-                        Secret in tacacs_secret; delivered by the Job "TACACS+:
+                        Secret related by tacacs_secret; delivered by the Job "TACACS+:
                         Apply and Report" (tacacs/jobs), since Nautobot's API
                         never gives out secret values
   * tagged devices    — devices carrying TACACS_DEVICE_TAG, from GraphQL and

@@ -1055,29 +1055,35 @@ Out of the box the container is **healthy but inert** — it serves the seed con
 
 Set up once:
 
-1. **Custom fields** (Extensibility → Custom Fields), both for the content type `dcim | device`. The **key** must be exactly this; check it before you save.
+1. **Custom field** (Extensibility → Custom Fields): label *TACACS+ enabled*, key `tacacs_enabled`, type *Boolean*, content type `dcim | device`. Here and in the next step the **key** must be exactly this; check it before you save.
+2. **Relationship** (Extensibility → Relationships):
 
-   | Label | Key | Type |
-   |---|---|---|
-   | TACACS+ enabled | `tacacs_enabled` | Boolean |
-   | TACACS+ secret | `tacacs_secret` | Select |
+   | Field | Value |
+   |---|---|
+   | Label | `tacacs_secret` (any label works) |
+   | Key | `tacacs_secret` |
+   | Type | One to Many |
+   | Source type | `extras \| secret` |
+   | Source label | *TACACS+ devices* (shown on the Secret) |
+   | Destination type | `dcim \| device` |
+   | Destination label | *TACACS+ secret* (shown on the device) |
 
-2. **Keys.** Make one, and a Secret for it: provider *Text File*, path `/opt/nautobot/secrets/tacacs-key-1` (any other provider works too).
+   This way round, a device has one Secret, and several devices can share it. The other way round (source `dcim | device`) works too, but then each Secret can belong to only one device, a device with several isn't served, and the bulk edit can't set it. Nautobot can't turn a relationship around: delete it and create it again.
+3. **Keys.** Make one, and a Secret for it: provider *Text File*, path `/opt/nautobot/secrets/tacacs-key-1` (any other provider works too).
 
    ```bash
    openssl rand -hex 16 | ./add-secret.sh tacacs-key-1
    ```
 
-3. **Choices.** Add one choice to `tacacs_secret` for each Secret, spelled exactly like the Secret's name. If you rename the Secret, rename the choice too.
 4. **Jobs.** Enable **TACACS+: Apply and Report** and **TACACS+: Show Logs** under Jobs.
 
-For each device: give it a primary IPv4 (the address its TACACS+ traffic comes from), set *TACACS+ enabled* to Yes, choose its *TACACS+ secret*, and run **TACACS+: Apply and Report**. It reports for every device whether the server accepts it and, if not, why. The bulk edit of the device list has both fields.
+For each device: give it a primary IPv4 (the address its TACACS+ traffic comes from), set *TACACS+ enabled* to Yes, choose its *TACACS+ secret* under Relationships, and run **TACACS+: Apply and Report**. It reports for every device whether the server accepts it and, if not, why. The bulk edit of the device list has both.
 
 - **Nothing changes on the server until the Job runs**, also when you disable, re-address or delete a device or change a Secret's value. Run it after your changes, or schedule it.
 - **Changing a key:** choose another Secret, or change the Secret's value, then run the Job and change the key on the device. In between, the device can't use TACACS+ and falls back to its local login.
 - **If a Secret can't be read**, the Job reports it and the server keeps the last key it had for that device. Without one, the device isn't served, unless it still has the older tag (below).
-- **Permissions:** whoever may edit devices decides which ones can use the server. Show Logs writes user names and commands into its Job Result, which stays in Nautobot until you delete it, readable by everyone who may view job results. Commands can include keys and passwords that someone typed in configuration mode.
-- **Docker Desktop** hides the devices' addresses from the server. There every device needs `TACACS_DEFAULT_KEY`, and the choices above have no effect.
+- **Permissions:** whoever may edit devices decides which ones can use the server. Whoever may edit a Secret can also choose its devices. Show Logs writes user names and commands into its Job Result, which stays in Nautobot until you delete it, readable by everyone who may view job results. Commands can include keys and passwords that someone typed in configuration mode.
+- **Docker Desktop** hides the devices' addresses from the server. There every device needs `TACACS_DEFAULT_KEY`, and the Secrets chosen above have no effect.
 
 The older way still works: devices with the tag `tacacs` are served with the key in `./secrets/tacacs/<device-name>.key`, or else `TACACS_DEFAULT_KEY`. The server looks for them every 5 minutes. A device that has both uses its Secret.
 
@@ -1111,7 +1117,7 @@ All values live in `.env` (see `env.example` for the full list). None are needed
 | `TACACS_ADMIN_GROUP` / `TACACS_READONLY_GROUP` | AD group names mapped to priv-15 / priv-1. |
 | `TACACS_BREAKGLASS_USER` | Username of the server-side break-glass local admin (default `breakglass`; see below). Its password hash lives in `./secrets/tacacs/breakglass.hash`, **not** `.env`. |
 | `TACACS_NAUTOBOT_TOKEN` | Nautobot API token for looking up tagged devices (read-only access is enough, but it must see all of them). Auto-filled with the superuser token by `setup.sh --with-tacacs` on the **lab** tier; set a scoped token yourself on staging/production. Empty ⇒ tagged devices only change when **TACACS+: Apply and Report** runs. |
-| `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve the older way, without the custom fields. |
+| `TACACS_DEVICE_TAG` | Nautobot tag (default `tacacs`) marking devices to serve the older way, without the custom field and the relationship. |
 | `TACACS_DEFAULT_KEY` | Shared key of the *tagged* devices without their own `./secrets/tacacs/<device-name>.key` (32 chars, generated by setup.sh). Never used for a device with `tacacs_enabled` and a Secret. |
 | `TACACS_OPEN_DEFAULT` | Unset means `false`. `true` adds a catch-all client: **any** source IP holding the shared default key may authenticate (and try AD passwords). Needed only on **Docker Desktop**, whose port publishing hides device IPs. A native Linux engine preserves client IPs, so keep it `false` there: only the devices from Nautobot (RFC 8907 §10.5.2 allow-listing) are served. `setup.sh` writes the right value for your engine, and the entrypoint logs a WARNING while it's `true`. |
 
@@ -1169,6 +1175,7 @@ Validate from the device with `test aaa group TACGRP <user> <pass> legacy`, whic
 - **TLS:** classic TACACS+ obfuscation is *not* encryption (RFC 8907 §10.1) — deploy on an isolated management network. TACACS+-over-TLS-1.3 (RFC 9887) exists and IOS-XE supports it from 17.18.1, but with early-field interop caveats; it's a later opt-in, not the default here.
 - **Deleting the device tag** (rather than untagging devices) removes all tagged devices from the server, except those with `tacacs_enabled` and a Secret.
 - **What to back up:** the `nautobot_tacacs_log` volume (the logs), `./secrets/tacacs/` (break-glass hash, keys of tagged devices) and the Secrets' own files in `./secrets/`. The `nautobot_tacacs` volume (rendered config and device list, with the keys) can be made again: run **TACACS+: Apply and Report** after losing it.
+- **Updating from the custom field `tacacs_secret`:** older versions read the Secret's name from a custom field. Create the relationship, choose each device's Secret there, delete the custom field, and run **TACACS+: Apply and Report**. Until then the server keeps the keys it has.
 - **Updating from before the Jobs:** older log files stay in the `nautobot_tacacs` volume, where Show Logs doesn't see them. Tagged devices keep working.
 - **Reset:** `./reset.sh` removes the container, both volumes, and the built image along with the rest of the stack; `--keep-tacacs` spares them.
 

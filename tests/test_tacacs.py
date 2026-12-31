@@ -219,25 +219,53 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(load_jobs("firmware")[1], [])
 
     def test_secret_key(self):
-        def key(value=None, error=None, chosen="a", exists=True):
-            secret = mock.Mock()
-            secret.get_value.side_effect = error
-            secret.get_value.return_value = value
-            with mock.patch.object(self.jobs, "Secret") as model:
-                model.objects.filter.return_value.first.return_value = secret if exists else None
-                return self.jobs.secret_key(types.SimpleNamespace(cf={"tacacs_secret": chosen}))
+        def key(value=None, error=None, names="a"):
+            secrets = [mock.Mock() for _ in names]
+            for secret, name in zip(secrets, names):
+                secret.name = name
+                secret.get_value.side_effect = error
+                secret.get_value.return_value = value
+            return self.jobs.secret_key(mock.Mock(), secrets)
 
         self.assertEqual(key(f"{KEY}\n"), ("a", KEY, None))
-        self.assertIn("nothing is chosen", key(chosen=None)[2])
-        self.assertIn("`a` is not the name", key(exists=False)[2])
+        self.assertIn("nothing is chosen", key(names="")[2])
+        self.assertEqual(self.jobs.secret_key(mock.Mock(), None), key(names=""))
+        self.assertIsNone(key(KEY, names="ba")[1])
+        self.assertIn("more than one is chosen in the relationship `tacacs_secret`: `a`, `b`", key(KEY, names="ba")[2])
         for value in ("", None, "two words", "é", "a" * 256):
             self.assertIsNone(key(value)[1])
             self.assertIsNotNone(key(value)[2])
-        for result in (key(chosen=None), key(exists=False), key(""), key(error=ValueError())):
+        for result in (key(names=""), key(names="ab"), key(""), key(error=ValueError())):
             self.assertEqual(sanitize(result[2]), result[2])
         problem = key(error=ValueError(f"/path {KEY}"))[2]
         self.assertIn("ValueError", problem)
         self.assertNotIn(KEY, problem)
+
+    def test_setup_problems(self):
+        jobs = self.jobs
+        good = mock.Mock(type="boolean")
+
+        def problems(field=good, ends=(jobs.Secret, jobs.Device)):
+            ends = [mock.Mock(**{"model_class.return_value": model}) for model in ends or ()]
+            relationship = types.SimpleNamespace(source_type=ends[0], destination_type=ends[1]) if ends else None
+            with (
+                mock.patch.object(jobs, "CustomField") as fields,
+                mock.patch.object(jobs, "Relationship") as relationships,
+            ):
+                fields.objects.filter.return_value.first.return_value = field
+                relationships.objects.filter.return_value.first.return_value = relationship
+                found = jobs.setup_problems()
+                side = jobs.device_side()
+            for problem in found:
+                self.assertEqual(sanitize(problem), problem)
+            return len(found), side
+
+        self.assertEqual(problems(), (0, "destination"))
+        self.assertEqual(problems(ends=(jobs.Device, jobs.Secret)), (0, "source"))
+        self.assertEqual(problems(ends=(jobs.Device, jobs.Device)), (1, None))
+        self.assertEqual(problems(ends=None), (1, None))
+        self.assertEqual(problems(field=None), (1, "destination"))
+        self.assertEqual(problems(field=mock.Mock(type="text"), ends=None), (2, None))
 
     def test_report_is_not_redacted(self):
         job = self.jobs.TacacsApply()
@@ -245,7 +273,7 @@ class JobsTest(unittest.TestCase):
         switch = types.SimpleNamespace(name="sw1", primary_ip4=types.SimpleNamespace(host="192.0.2.1"))
         job.report(switch, "secret tac-a", None)
         job.report(switch, "secret tac-a", "the key `tac-b` can't be read (X)")
-        job.report(switch, None, "nothing is chosen in `tacacs_secret`")
+        job.report(switch, None, "nothing is chosen in the relationship `tacacs_secret`")
         logged = [call.args[0] % call.args[1:] for call in job.logger.method_calls]
         self.assertEqual(logged[0], "`sw1`: served at `192.0.2.1`, with the key `tac-a`.")
         self.assertEqual([sanitize(line) for line in logged], logged)

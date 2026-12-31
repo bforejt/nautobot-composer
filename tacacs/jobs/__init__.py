@@ -6,8 +6,9 @@ the tacacs profile is in .env.
 
 They reach the server only through the log volume, /tacacs on the Celery
 worker: Apply leaves a file in request/, and tacacs/render.py takes it,
-deletes it and answers in status.json.  Which devices are served is set by two
-custom fields that the user creates; the Jobs only read them.
+deletes it and answers in status.json.  The custom field tacacs_enabled says
+which devices are served, and the relationship tacacs_secret with which Secret.
+The user creates both; the Jobs only read them.
 """
 
 import collections
@@ -23,14 +24,13 @@ import time
 from celery.exceptions import SoftTimeLimitExceeded
 from nautobot.apps.jobs import BooleanVar, ChoiceVar, IntegerVar, Job, ObjectVar, StringVar, register_jobs
 from nautobot.dcim.models import Device
-from nautobot.extras.models import CustomField, Secret
+from nautobot.extras.models import CustomField, Relationship, RelationshipAssociation, Secret
 
 name = "TACACS+"
 
 SHARED = pathlib.Path("/tacacs")
 ENABLED = "tacacs_enabled"
 SECRET = "tacacs_secret"
-FIELDS = {ENABLED: ("boolean", "Boolean"), SECRET: ("select", "Select")}
 # The same rule as valid_key() in tacacs/render.py.
 KEY_RE = re.compile(r"[\x21-\x7e]{1,255}")
 WAIT = 60  # seconds for the server to answer; it may be in a 15 s query to Nautobot
@@ -43,32 +43,58 @@ def code(text):
     return f"{ticks} {text} {ticks}" if "`" in text else f"`{text}`"
 
 
-def field_problems():
-    """What is wrong with the two custom fields, one sentence each."""
+def device_side():
+    """The side of the relationship that the devices are on, None if it has other objects."""
+    relationship = Relationship.objects.filter(key=SECRET).first()
+    ends = relationship and (relationship.source_type.model_class(), relationship.destination_type.model_class())
+    return {(Secret, Device): "destination", (Device, Secret): "source"}.get(ends)
+
+
+def setup_problems():
+    """What is wrong with the custom field and the relationship, one sentence each."""
     problems = []
-    for key, (kind, label) in FIELDS.items():
-        field = CustomField.objects.filter(key=key).first()
-        if field is None:
-            problems.append(f"The custom field {code(key)} does not exist: create it, type {label}, for dcim | device.")
-        elif field.type != kind:
-            problems.append(f"The custom field {code(key)} has the wrong type: it must be {label}.")
-        elif not field.content_types.filter(app_label="dcim", model="device").exists():
-            problems.append(f"The custom field {code(key)} is not for devices: add the content type dcim | device.")
+    field = CustomField.objects.filter(key=ENABLED).first()
+    if field is None:
+        problems.append(f"The custom field {code(ENABLED)} does not exist: create it, type Boolean, for dcim | device.")
+    elif field.type != "boolean":
+        problems.append(f"The custom field {code(ENABLED)} has the wrong type: it must be Boolean.")
+    elif not field.content_types.filter(app_label="dcim", model="device").exists():
+        problems.append(f"The custom field {code(ENABLED)} is not for devices: add the content type dcim | device.")
+    if not device_side():
+        problems.append(
+            f"The relationship {code(SECRET)} does not exist or connects other objects: it must have the type "
+            "One to Many, the source `extras | secret`, and the destination `dcim | device`."
+        )
     return problems
 
 
-def secret_key(device):
+def related_secrets(devices):
+    """{device ID: [its Secrets]} from the relationship."""
+    side = device_side()
+    other = "source" if side == "destination" else "destination"
+    pairs = RelationshipAssociation.objects.filter(relationship__key=SECRET, **{f"{side}_id__in": devices.values("pk")})
+    pairs = list(pairs.values_list(f"{side}_id", f"{other}_id"))
+    secrets = Secret.objects.in_bulk({secret for _, secret in pairs})
+    found = collections.defaultdict(list)
+    for device, secret in pairs:
+        if secret in secrets:
+            found[device].append(secrets[secret])
+    return found
+
+
+def secret_key(device, secrets):
     """(name of the device's Secret, its key or None, why there is no key).
 
     Nautobot blanks the word after "secret" in a job log, so no message may
     have the name there.
     """
-    secret_name = device.cf.get(SECRET) or ""
-    if not secret_name:
-        return "", None, f"nothing is chosen in {code(SECRET)}"
-    secret = Secret.objects.filter(name=secret_name).first()
-    if secret is None:
-        return secret_name, None, f"{code(secret_name)} is not the name of a Nautobot Secret"
+    if not secrets:
+        return "", None, f"nothing is chosen in the relationship {code(SECRET)}"
+    if len(secrets) > 1:
+        names = ", ".join(sorted(code(secret.name) for secret in secrets))
+        return "", None, f"more than one is chosen in the relationship {code(SECRET)}: {names}"
+    secret = secrets[0]
+    secret_name = secret.name
     try:
         key = str(secret.get_value(obj=device) or "").strip()
     except SoftTimeLimitExceeded:
@@ -93,14 +119,20 @@ class TacacsApply(Job):
         time_limit = 660
 
     def run(self):
-        problems = field_problems()
+        problems = setup_problems()
         for problem in problems:
             self.logger.error("%s", problem)
         if problems:
-            raise RuntimeError("Nothing was changed: the custom fields are not ready, see the log.")
+            raise RuntimeError("Nothing was changed: the setup in Nautobot is not complete, see the log.")
+        if CustomField.objects.filter(key=SECRET).exists():
+            self.logger.warning(
+                "The custom field %s is no longer used, only the relationship with that key. Delete the field.",
+                code(SECRET),
+            )
 
         # Every device, whoever runs the Job: the server must not lose one because this user can't see it.
         chosen = Device.objects.filter(_custom_field_data__tacacs_enabled=True)
+        secrets = related_secrets(chosen)
         tag = os.environ.get("TACACS_DEVICE_TAG", "").strip() or "tacacs"
         lists = {"tagged": [], "enabled": []}
         devices, reasons = {}, {}
@@ -115,7 +147,7 @@ class TacacsApply(Job):
                 else:
                     entry = {"id": pk, "name": device.name, "address": device.primary_ip4.host}
                     if source == "enabled":
-                        entry["secret"], entry["key"], problem = secret_key(device)
+                        entry["secret"], entry["key"], problem = secret_key(device, secrets.get(device.pk))
                         if problem:
                             reasons[pk] = problem
                     lists[source].append(entry)
